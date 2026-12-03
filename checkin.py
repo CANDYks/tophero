@@ -1,3 +1,4 @@
+import json
 import os
 import random
 import re
@@ -16,6 +17,7 @@ SITE_ID = 1028526
 PROJECT_ID = 1028637
 FALLBACK_ACTIVITY_IDS = [1113663, 1113434]
 AUTO_CODES_URL = "https://autopheroes.space/api/public/state"
+REDEEM_CACHE_FILE = "redeemed_codes.json"
 
 DISCORD_WEBHOOK = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
 MANUAL_CODES_RAW = os.environ.get("MANUAL_CODES", "").strip()
@@ -35,6 +37,7 @@ BASE_HEADERS = {
 
 JWT_PATTERN = re.compile(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
 CODE_PATTERN = re.compile(r"^[A-Za-z0-9_-]{4,32}$")
+GLOBAL_INVALID_KEYWORDS = ("過期", "过期", "expired", "不存在", "無效", "无效", "invalid")
 
 
 def notify_discord(message: str):
@@ -50,6 +53,27 @@ def notify_discord(message: str):
             )
         except Exception as e:
             print(f"Discord 通知發送失敗: {e}")
+
+
+def load_redeem_cache() -> dict[str, list[str]]:
+    if not os.path.exists(REDEEM_CACHE_FILE):
+        return {}
+    try:
+        with open(REDEEM_CACHE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            if isinstance(data, dict):
+                return data
+    except Exception as e:
+        print(f"⚠️ 讀取禮包碼快取失敗，將重新建立：{e}")
+    return {}
+
+
+def save_redeem_cache(cache: dict[str, list[str]]):
+    try:
+        with open(REDEEM_CACHE_FILE, "w", encoding="utf-8") as f:
+            json.dump(cache, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        print(f"⚠️ 寫入禮包碼快取失敗：{e}")
 
 
 def request_with_retry(
@@ -110,15 +134,16 @@ def load_accounts() -> list[tuple[str, str]]:
 
 def _is_inactive_entry(item: dict) -> bool:
     for key in ("active", "is_active", "isActive", "enabled", "valid", "isValid"):
-        if key in item and item[key] is False:
+        if key in item and item[key] in (False, 0, "0", "false", "False"):
             return True
-    for key in ("expired", "is_expired", "isExpired", "disabled"):
-        if key in item and item[key] is True:
+    for key in ("expired", "is_expired", "isExpired", "disabled", "inactive"):
+        if key in item and item[key] in (True, 1, "1", "true", "True"):
             return True
-    if "status" in item:
-        status_val = str(item["status"]).strip().lower()
-        if status_val in {"inactive", "expired", "disabled", "invalid", "0", "false"}:
-            return True
+    for key in ("status", "state"):
+        if key in item:
+            status_val = str(item[key]).strip().lower()
+            if status_val in {"inactive", "expired", "disabled", "invalid", "ended", "0", "false"}:
+                return True
     return False
 
 
@@ -135,7 +160,10 @@ def _extract_codes_recursive(obj, found: list[str]):
                     if CODE_PATTERN.match(candidate) and not _is_inactive_entry(obj):
                         found.append(candidate)
                         break
-        for v in obj.values():
+        for k, v in obj.items():
+            # 略過名稱明顯為過期／停用的區塊
+            if any(w in str(k).lower() for w in ("inactive", "expired", "archived")):
+                continue
             if isinstance(v, (dict, list)):
                 _extract_codes_recursive(v, found)
 
@@ -163,13 +191,10 @@ def fetch_gift_codes() -> list[str]:
         data = resp.json()
         auto_found: list[str] = []
         _extract_codes_recursive(data, auto_found)
-        auto_unique = list(dict.fromkeys(auto_found))
-        if len(auto_unique) > 15:
-            print(f"⚠️ 抓到過多候選碼 ({len(auto_unique)} 組)，先截取前 15 組：{auto_unique[:15]}")
-            auto_unique = auto_unique[:15]
+        auto_unique = list(dict.fromkeys(auto_found))[:20]
         codes.extend(auto_unique)
         if auto_unique:
-            print(f"🎁 從 autopheroes.space 抓到 {len(auto_unique)} 組有效禮包碼：{auto_unique}")
+            print(f"🎁 從 autopheroes.space 抓到 {len(auto_unique)} 組禮包碼：{auto_unique}")
         else:
             print(f"⚠️ 未從 autopheroes.space 解析到禮包碼，回應前 300 字：{resp.text[:300]}")
     except Exception as e:
@@ -195,7 +220,6 @@ def fetch_candidate_activity_ids() -> list[int]:
         text = resp.text.replace('\\"', '"')
 
         raw_ids: list[str] = []
-        # 優先收集「簽到 / sign」關鍵字附近出現的編號
         for m in re.finditer(r"(?:sign[-_]?in|signIn|簽到)", text, re.IGNORECASE):
             snippet = text[max(0, m.start() - 250) : m.end() + 250]
             raw_ids.extend(re.findall(r'"(?:activity_)?id"\s*:\s*"?(\d{5,9})"?', snippet))
@@ -231,7 +255,6 @@ def verify_sign_in_activities(
             f"?page_size=10&site_id={SITE_ID}&page_no=1&activity_id={cid}"
         )
         try:
-            # 驗證階段不重試太久，避免卡住
             resp = request_with_retry(
                 session, "GET", url, max_retries=2, base_wait=8, headers=headers
             )
@@ -321,10 +344,20 @@ def checkin_activities(
 
 
 def redeem_gift_codes(
-    session: requests.Session, token: str, gift_codes: list[str]
+    session: requests.Session,
+    token: str,
+    player_id: str,
+    gift_codes: list[str],
+    cache: dict[str, list[str]],
+    global_invalid_codes: set[str],
 ) -> str:
     if not gift_codes:
         return ""
+
+    done_set = set(cache.get(player_id, []))
+    pending = [c for c in gift_codes if c not in done_set and c not in global_invalid_codes]
+    if not pending:
+        return " ｜ 🎁無新碼(已全數處理)"
 
     redeem_url = "https://store.topheroes.com/api/v2/store/redemption/redeem"
     headers = {
@@ -335,31 +368,48 @@ def redeem_gift_codes(
     succeeded = []
     skipped = 0
     rate_limited = 0
+    consecutive_429 = 0
 
-    for i, code in enumerate(gift_codes):
+    for i, code in enumerate(pending):
         payload = {
             "project_id": PROJECT_ID,
             "redemption_code": code,
         }
         try:
             resp = request_with_retry(
-                session, "POST", redeem_url, max_retries=2, base_wait=8, headers=headers, json=payload
+                session, "POST", redeem_url, max_retries=2, base_wait=10, headers=headers, json=payload
             )
             if resp.status_code == 429:
                 rate_limited += 1
+                consecutive_429 += 1
+                if consecutive_429 >= 3:
+                    remaining = len(pending) - 1 - i
+                    rate_limited += remaining
+                    print(f"   ⚠️ 連續觸發 429，保留剩餘 {remaining + 1} 組禮包碼待下次自動補領")
+                    break
             else:
+                consecutive_429 = 0
                 data = resp.json()
-                if data.get("code") == 1:
+                code_val = data.get("code")
+                msg = str(data.get("message") or data.get("data") or "")
+                # 已成功送達並取得結果，記進快取避免以後重複送出
+                done_set.add(code)
+                if code_val == 1:
                     succeeded.append(code)
                 else:
                     skipped += 1
+                    if any(k in msg.lower() for k in GLOBAL_INVALID_KEYWORDS):
+                        global_invalid_codes.add(code)
+                        print(f"   ℹ️ 禮包碼 {code} 已過期/無效({msg})，後續帳號自動略過")
         except Exception:
             skipped += 1
 
-        if i < len(gift_codes) - 1:
-            time.sleep(random.uniform(2.0, 3.0))
+        if i < len(pending) - 1:
+            time.sleep(random.uniform(5.5, 7.5))
 
-    extra = f"，限流跳過 {rate_limited}" if rate_limited else ""
+    cache[player_id] = sorted(done_set)
+
+    extra = f"，限流留待補領 {rate_limited}" if rate_limited else ""
     if succeeded:
         return f" ｜ 🎁領到 {len(succeeded)} 組({', '.join(succeeded)})，略過 {skipped}{extra}"
     return f" ｜ 🎁無新碼可領(略過 {skipped}{extra})"
@@ -372,6 +422,9 @@ def main():
         raise SystemExit(1)
 
     print(f"🚀 開始執行，共 {len(accounts)} 個帳號")
+    redeem_cache = load_redeem_cache()
+    global_invalid_codes: set[str] = set()
+
     candidate_ids = fetch_candidate_activity_ids()
     gift_codes = fetch_gift_codes()
     active_ids: list[int] | None = None
@@ -379,31 +432,37 @@ def main():
     results = []
     has_error = False
 
-    for idx, (pid, sid) in enumerate(accounts):
-        print(f"▶ [{idx + 1}/{len(accounts)}] 正在處理帳號 `{pid}` ({sid})...")
-        session = requests.Session()
-        session.headers.update(BASE_HEADERS)
-        try:
-            token = login_player(session, pid, sid)
-            if active_ids is None:
-                active_ids = verify_sign_in_activities(session, token, candidate_ids)
+    try:
+        for idx, (pid, sid) in enumerate(accounts):
+            print(f"▶ [{idx + 1}/{len(accounts)}] 正在處理帳號 `{pid}` ({sid})...")
+            session = requests.Session()
+            session.headers.update(BASE_HEADERS)
+            try:
+                token = login_player(session, pid, sid)
+                if active_ids is None:
+                    active_ids = verify_sign_in_activities(session, token, candidate_ids)
 
-            ok, detail = checkin_activities(session, token, active_ids)
-            redeem_summary = redeem_gift_codes(session, token, gift_codes)
+                ok, detail = checkin_activities(session, token, active_ids)
+                redeem_summary = redeem_gift_codes(
+                    session, token, pid, gift_codes, redeem_cache, global_invalid_codes
+                )
 
-            status = "✅" if ok else "⚠️"
-            if not ok:
+                status = "✅" if ok else "⚠️"
+                if not ok:
+                    has_error = True
+                line = f"{status} 帳號 `{pid}` ({sid})：{detail}{redeem_summary}"
+            except Exception as e:
                 has_error = True
-            line = f"{status} 帳號 `{pid}` ({sid})：{detail}{redeem_summary}"
-        except Exception as e:
-            has_error = True
-            line = f"❌ 帳號 `{pid}` ({sid}) 執行錯誤：{e}"
+                line = f"❌ 帳號 `{pid}` ({sid}) 執行錯誤：{e}"
 
-        print(line)
-        results.append(line)
+            print(line)
+            results.append(line)
 
-        if idx < len(accounts) - 1:
-            time.sleep(random.uniform(8, 11))
+            if idx < len(accounts) - 1:
+                time.sleep(random.uniform(8, 11))
+    finally:
+        # 確保已處理的禮包碼進度一定會存檔
+        save_redeem_cache(redeem_cache)
 
     header = f"🎮 **王國之歌自動簽到＆禮包碼結果**（簽到：`{active_ids}`，禮包碼：`{len(gift_codes)}` 組）\n"
     notify_discord(header + "\n".join(results))
