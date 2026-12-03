@@ -2,10 +2,13 @@ name: TopHeroes Daily Check-in
 
 on:
   schedule:
-    # 每天台灣時間 08:15 自動執行（UTC 00:15，避開整點尖峰）
     - cron: "15 0 * * *"
-  workflow_dispatch: # 讓你隨時可以手動按按鈕測試
-
+  workflow_dispatch:
+    inputs:
+      codes:
+        description: "手動補領禮包碼（多組用逗號隔開，留空則只領自動抓取的）"
+        required: false
+        default: ""
 jobs:
   checkin:
     runs-on: ubuntu-latest
@@ -27,4 +30,5 @@ jobs:
           PLAYER_ID: ${{ secrets.PLAYER_ID }}
           SERVER_ID: ${{ secrets.SERVER_ID }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          MANUAL_CODES: ${{ github.event.inputs.codes }}
         run: python checkin.py
