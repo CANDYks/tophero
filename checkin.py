@@ -1,11 +1,13 @@
 import os
+import random
 import re
 import time
 import urllib.parse
 import requests
 
 SITE_ID = 1028526
-ACTIVITY_ID = 1113663
+# 同時執行兩個簽到活動（每日簽到 + 活動簽到）
+ACTIVITY_IDS = [1113663, 1113434]
 DISCORD_WEBHOOK = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
 
 BASE_HEADERS = {
@@ -27,10 +29,28 @@ JWT_PATTERN = re.compile(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
 def notify_discord(message: str):
     if not DISCORD_WEBHOOK:
         return
-    try:
-        requests.post(DISCORD_WEBHOOK, json={"content": message}, timeout=10)
-    except Exception as e:
-        print(f"Discord 通知發送失敗: {e}")
+    chunk_size = 1800
+    for i in range(0, len(message), chunk_size):
+        try:
+            requests.post(
+                DISCORD_WEBHOOK,
+                json={"content": message[i : i + chunk_size]},
+                timeout=10,
+            )
+        except Exception as e:
+            print(f"Discord 通知發送失敗: {e}")
+
+
+def post_with_retry(session: requests.Session, url: str, max_retries: int = 4, **kwargs):
+    for attempt in range(1, max_retries + 1):
+        resp = session.post(url, timeout=15, **kwargs)
+        if resp.status_code != 429:
+            return resp
+        retry_after = resp.headers.get("Retry-After")
+        wait_sec = int(retry_after) if (retry_after and retry_after.isdigit()) else 15 * attempt
+        print(f"⏳ 觸發頻率限制 (429)，等待 {wait_sec} 秒後進行第 {attempt} 次重試...")
+        time.sleep(wait_sec)
+    return resp
 
 
 def extract_token(resp: requests.Response, session: requests.Session) -> str:
@@ -68,6 +88,7 @@ def checkin_one(player_id: str, server_id: str) -> tuple[bool, str]:
     session = requests.Session()
     session.headers.update(BASE_HEADERS)
 
+    # 1. 登入一次取得 Token
     login_url = "https://store.topheroes.com/api/v2/store/login/player"
     login_payload = {
         "site_id": SITE_ID,
@@ -75,27 +96,49 @@ def checkin_one(player_id: str, server_id: str) -> tuple[bool, str]:
         "server_id": server_id,
         "device": "pc",
     }
-    login_resp = session.post(login_url, json=login_payload, timeout=15)
+    login_resp = post_with_retry(session, login_url, json=login_payload)
     login_resp.raise_for_status()
 
     token = extract_token(login_resp, session)
     if not token:
         return False, f"登入失敗，找不到 Token：{login_resp.text[:150]}"
 
+    # 2. 依序執行兩個簽到活動
     checkin_url = "https://store.topheroes.com/api/v2/store/sale/biz/sign-in/gift/receive"
     checkin_headers = {
         "authorization": f"Bearer {token}",
         "cookie": f"lang=tw; site-token=Bearer%20{token}",
     }
-    checkin_payload = {
-        "sign_in_type": 1,
-        "site_id": SITE_ID,
-        "activity_id": ACTIVITY_ID,
-    }
-    checkin_resp = session.post(
-        checkin_url, headers=checkin_headers, json=checkin_payload, timeout=15
-    )
-    return checkin_resp.ok, f"HTTP {checkin_resp.status_code} | {checkin_resp.text[:200]}"
+
+    details = []
+    all_ok = True
+
+    for i, act_id in enumerate(ACTIVITY_IDS):
+        checkin_payload = {
+            "sign_in_type": 1,
+            "site_id": SITE_ID,
+            "activity_id": act_id,
+        }
+        resp = post_with_retry(
+            session, checkin_url, headers=checkin_headers, json=checkin_payload
+        )
+        try:
+            data = resp.json()
+            code = data.get("code")
+            msg = data.get("message") or data.get("data") or ""
+            if code == 1:
+                details.append(f"[{act_id}] 成功({msg})")
+            else:
+                all_ok = False
+                details.append(f"[{act_id}] code={code}({msg})")
+        except Exception:
+            all_ok = False
+            details.append(f"[{act_id}] HTTP {resp.status_code}")
+
+        if i < len(ACTIVITY_IDS) - 1:
+            time.sleep(1.5)
+
+    return all_ok, " ｜ ".join(details)
 
 
 def main():
@@ -110,7 +153,7 @@ def main():
     for idx, (pid, sid) in enumerate(accounts):
         try:
             ok, detail = checkin_one(pid, sid)
-            status = "✅" if ok else "❌"
+            status = "✅" if ok else "⚠️"
             if not ok:
                 has_error = True
             line = f"{status} 帳號 `{pid}` ({sid})：{detail}"
@@ -122,7 +165,7 @@ def main():
         results.append(line)
 
         if idx < len(accounts) - 1:
-            time.sleep(2)
+            time.sleep(random.uniform(8, 11))
 
     notify_discord("🎮 **王國之歌自動簽到結果**\n" + "\n".join(results))
 
