@@ -1,4 +1,5 @@
 import os
+import re
 import urllib.parse
 import requests
 
@@ -22,6 +23,9 @@ BASE_HEADERS = {
     ),
 }
 
+# 自動匹配 JWT 格式的 Token (eyJ開頭的三段字串)
+JWT_PATTERN = re.compile(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
+
 
 def notify_discord(message: str):
     if not DISCORD_WEBHOOK:
@@ -33,22 +37,23 @@ def notify_discord(message: str):
 
 
 def extract_token(resp: requests.Response, session: requests.Session) -> str:
-    # 1. 優先從 Cookie 找 site-token
-    cookie_token = session.cookies.get("site-token")
-    if cookie_token:
-        decoded = urllib.parse.unquote(cookie_token)
-        return decoded.replace("Bearer ", "").strip()
+    # 1. 掃描所有 Cookie
+    for v in session.cookies.values():
+        m = JWT_PATTERN.search(urllib.parse.unquote(str(v)))
+        if m:
+            return m.group(0)
 
-    # 2. 否則從回傳的 JSON 裡找 token 欄位
-    try:
-        data = resp.json()
-        if isinstance(data, dict):
-            inner = data.get("data") if isinstance(data.get("data"), dict) else data
-            for key in ("token", "access_token", "site_token"):
-                if inner.get(key):
-                    return str(inner[key]).replace("Bearer ", "").strip()
-    except Exception:
-        pass
+    # 2. 掃描所有 Response Headers (如 Authorization / Set-Cookie)
+    for v in resp.headers.values():
+        m = JWT_PATTERN.search(urllib.parse.unquote(str(v)))
+        if m:
+            return m.group(0)
+
+    # 3. 掃描整段回傳內文 (JSON Body)
+    m = JWT_PATTERN.search(resp.text)
+    if m:
+        return m.group(0)
+
     return ""
 
 
@@ -69,14 +74,21 @@ def main():
 
     token = extract_token(login_resp, session)
     if not token:
-        msg = f"❌ 登入失敗，找不到 Token。伺服器回應：{login_resp.text[:300]}"
+        msg = (
+            f"❌ 登入失敗，找不到 Token。\n"
+            f"Headers: {list(login_resp.headers.keys())}\n"
+            f"回應：{login_resp.text}"
+        )
         print(msg)
         notify_discord(msg)
         raise SystemExit(1)
 
     # 2. 帶上 Token 執行每日簽到
     checkin_url = "https://store.topheroes.com/api/v2/store/sale/biz/sign-in/gift/receive"
-    checkin_headers = {"authorization": f"Bearer {token}"}
+    checkin_headers = {
+        "authorization": f"Bearer {token}",
+        "cookie": f"lang=tw; site-token=Bearer%20{token}",
+    }
     checkin_payload = {
         "sign_in_type": 1,
         "site_id": SITE_ID,
