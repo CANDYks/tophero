@@ -23,6 +23,7 @@ jobs:
 
       - name: Run check-in script
         env:
+          ACCOUNTS: ${{ secrets.ACCOUNTS }}
           PLAYER_ID: ${{ secrets.PLAYER_ID }}
           SERVER_ID: ${{ secrets.SERVER_ID }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
