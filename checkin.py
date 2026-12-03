@@ -1,13 +1,11 @@
 import os
 import re
+import time
 import urllib.parse
 import requests
 
 SITE_ID = 1028526
 ACTIVITY_ID = 1113663
-
-PLAYER_ID = os.environ["PLAYER_ID"].strip()
-SERVER_ID = os.environ["SERVER_ID"].strip()
 DISCORD_WEBHOOK = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
 
 BASE_HEADERS = {
@@ -23,7 +21,6 @@ BASE_HEADERS = {
     ),
 }
 
-# 自動匹配 JWT 格式的 Token (eyJ開頭的三段字串)
 JWT_PATTERN = re.compile(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
 
 
@@ -37,36 +34,45 @@ def notify_discord(message: str):
 
 
 def extract_token(resp: requests.Response, session: requests.Session) -> str:
-    # 1. 掃描所有 Cookie
     for v in session.cookies.values():
         m = JWT_PATTERN.search(urllib.parse.unquote(str(v)))
         if m:
             return m.group(0)
-
-    # 2. 掃描所有 Response Headers (如 Authorization / Set-Cookie)
     for v in resp.headers.values():
         m = JWT_PATTERN.search(urllib.parse.unquote(str(v)))
         if m:
             return m.group(0)
-
-    # 3. 掃描整段回傳內文 (JSON Body)
     m = JWT_PATTERN.search(resp.text)
-    if m:
-        return m.group(0)
-
-    return ""
+    return m.group(0) if m else ""
 
 
-def main():
+def load_accounts() -> list[tuple[str, str]]:
+    accounts = []
+    raw_accounts = os.environ.get("ACCOUNTS", "").strip()
+    if raw_accounts:
+        for line in re.split(r"[\n,]+", raw_accounts):
+            line = line.strip()
+            if ":" in line:
+                pid, sid = line.split(":", 1)
+                if pid.strip() and sid.strip():
+                    accounts.append((pid.strip(), sid.strip()))
+    else:
+        pid = os.environ.get("PLAYER_ID", "").strip()
+        sid = os.environ.get("SERVER_ID", "").strip()
+        if pid and sid:
+            accounts.append((pid, sid))
+    return accounts
+
+
+def checkin_one(player_id: str, server_id: str) -> tuple[bool, str]:
     session = requests.Session()
     session.headers.update(BASE_HEADERS)
 
-    # 1. 使用 UID 登入換取最新 Token
     login_url = "https://store.topheroes.com/api/v2/store/login/player"
     login_payload = {
         "site_id": SITE_ID,
-        "player_id": PLAYER_ID,
-        "server_id": SERVER_ID,
+        "player_id": player_id,
+        "server_id": server_id,
         "device": "pc",
     }
     login_resp = session.post(login_url, json=login_payload, timeout=15)
@@ -74,16 +80,8 @@ def main():
 
     token = extract_token(login_resp, session)
     if not token:
-        msg = (
-            f"❌ 登入失敗，找不到 Token。\n"
-            f"Headers: {list(login_resp.headers.keys())}\n"
-            f"回應：{login_resp.text}"
-        )
-        print(msg)
-        notify_discord(msg)
-        raise SystemExit(1)
+        return False, f"登入失敗，找不到 Token：{login_resp.text[:150]}"
 
-    # 2. 帶上 Token 執行每日簽到
     checkin_url = "https://store.topheroes.com/api/v2/store/sale/biz/sign-in/gift/receive"
     checkin_headers = {
         "authorization": f"Bearer {token}",
@@ -97,13 +95,39 @@ def main():
     checkin_resp = session.post(
         checkin_url, headers=checkin_headers, json=checkin_payload, timeout=15
     )
+    return checkin_resp.ok, f"HTTP {checkin_resp.status_code} | {checkin_resp.text[:200]}"
 
-    result_text = checkin_resp.text
-    print(f"HTTP {checkin_resp.status_code} | {result_text}")
 
-    # 3. 發送結果通知
-    msg = f"🎮 **王國之歌自動簽到結果**\n帳號：`{PLAYER_ID}` ({SERVER_ID})\n回應：`{result_text[:200]}`"
-    notify_discord(msg)
+def main():
+    accounts = load_accounts()
+    if not accounts:
+        print("❌ 找不到任何帳號設定，請檢查 Secrets 中的 ACCOUNTS 或 PLAYER_ID/SERVER_ID。")
+        raise SystemExit(1)
+
+    results = []
+    has_error = False
+
+    for idx, (pid, sid) in enumerate(accounts):
+        try:
+            ok, detail = checkin_one(pid, sid)
+            status = "✅" if ok else "❌"
+            if not ok:
+                has_error = True
+            line = f"{status} 帳號 `{pid}` ({sid})：{detail}"
+        except Exception as e:
+            has_error = True
+            line = f"❌ 帳號 `{pid}` ({sid}) 執行錯誤：{e}"
+
+        print(line)
+        results.append(line)
+
+        if idx < len(accounts) - 1:
+            time.sleep(2)
+
+    notify_discord("🎮 **王國之歌自動簽到結果**\n" + "\n".join(results))
+
+    if has_error:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
