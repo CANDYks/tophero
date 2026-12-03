@@ -127,13 +127,15 @@ def checkin_one(player_id: str, server_id: str) -> tuple[bool, str]:
             code = data.get("code")
             msg = data.get("message") or data.get("data") or ""
             if code == 1:
-                details.append(f"[{act_id}] 成功({msg})")
+                details.append(f"[{act_id}] ✅成功")
+            elif code == 10003:
+                details.append(f"[{act_id}] ⏭️已簽到/略過")
             else:
                 all_ok = False
-                details.append(f"[{act_id}] code={code}({msg})")
+                details.append(f"[{act_id}] ⚠️code={code}({msg})")
         except Exception:
             all_ok = False
-            details.append(f"[{act_id}] HTTP {resp.status_code}")
+            details.append(f"[{act_id}] ❌HTTP {resp.status_code}")
 
         if i < len(ACTIVITY_IDS) - 1:
             time.sleep(1.5)
