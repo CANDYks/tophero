@@ -1,9 +1,16 @@
 import os
 import random
 import re
+import sys
 import time
 import urllib.parse
 import requests
+
+# 開啟即時輸出，讓 GitHub Actions 立刻顯示每一行進度
+try:
+    sys.stdout.reconfigure(line_buffering=True)
+except Exception:
+    pass
 
 SITE_ID = 1028526
 PROJECT_ID = 1028637
@@ -46,19 +53,26 @@ def notify_discord(message: str):
 
 
 def request_with_retry(
-    session: requests.Session, method: str, url: str, max_retries: int = 4, **kwargs
+    session: requests.Session,
+    method: str,
+    url: str,
+    max_retries: int = 3,
+    base_wait: int = 12,
+    **kwargs,
 ):
     for attempt in range(1, max_retries + 1):
         resp = session.request(method, url, timeout=15, **kwargs)
         if resp.status_code != 429:
             return resp
+        if attempt == max_retries:
+            return resp
         retry_after = resp.headers.get("Retry-After")
         wait_sec = (
-            int(retry_after)
+            min(int(retry_after), 30)
             if (retry_after and retry_after.isdigit())
-            else 15 * attempt
+            else base_wait * attempt
         )
-        print(f"⏳ 觸發頻率限制 (429)，等待 {wait_sec} 秒後進行第 {attempt} 次重試...")
+        print(f"⏳ 觸發頻率限制 (429)，等待 {wait_sec} 秒後重試 ({attempt}/{max_retries - 1})...")
         time.sleep(wait_sec)
     return resp
 
@@ -113,7 +127,6 @@ def _extract_codes_recursive(obj, found: list[str]):
         for elem in obj:
             _extract_codes_recursive(elem, found)
     elif isinstance(obj, dict):
-        # 略過語系選單物件，避免誤抓語系代碼
         if not any(k in obj for k in ("locale", "language", "nativeName")):
             for key in ("code", "gift_code", "giftCode", "redemption_code", "redemptionCode"):
                 val = obj.get(key)
@@ -150,20 +163,23 @@ def fetch_gift_codes() -> list[str]:
         data = resp.json()
         auto_found: list[str] = []
         _extract_codes_recursive(data, auto_found)
-        codes.extend(auto_found)
-        if auto_found:
-            print(f"🎁 從 autopheroes.space 抓到 {len(auto_found)} 組有效禮包碼：{list(dict.fromkeys(auto_found))}")
+        auto_unique = list(dict.fromkeys(auto_found))
+        if len(auto_unique) > 15:
+            print(f"⚠️ 抓到過多候選碼 ({len(auto_unique)} 組)，先截取前 15 組：{auto_unique[:15]}")
+            auto_unique = auto_unique[:15]
+        codes.extend(auto_unique)
+        if auto_unique:
+            print(f"🎁 從 autopheroes.space 抓到 {len(auto_unique)} 組有效禮包碼：{auto_unique}")
         else:
             print(f"⚠️ 未從 autopheroes.space 解析到禮包碼，回應前 300 字：{resp.text[:300]}")
     except Exception as e:
         print(f"⚠️ 抓取 autopheroes.space 禮包碼失敗：{e}")
 
-    # 去重並保留順序
     return list(dict.fromkeys(codes))
 
 
 def fetch_candidate_activity_ids() -> list[int]:
-    """從官網首頁 HTML 撈出所有可能的活動編號"""
+    """從官網首頁 HTML 撈出可能的簽到活動編號"""
     try:
         resp = requests.get(
             "https://store.topheroes.com/tw",
@@ -179,15 +195,16 @@ def fetch_candidate_activity_ids() -> list[int]:
         text = resp.text.replace('\\"', '"')
 
         raw_ids: list[str] = []
-        raw_ids.extend(re.findall(r'"activity_?[iI]d"\s*:\s*"?(\d{5,9})"?', text))
-        raw_ids.extend(re.findall(r"activity_id=(\d{5,9})", text))
-
+        # 優先收集「簽到 / sign」關鍵字附近出現的編號
         for m in re.finditer(r"(?:sign[-_]?in|signIn|簽到)", text, re.IGNORECASE):
             snippet = text[max(0, m.start() - 250) : m.end() + 250]
             raw_ids.extend(re.findall(r'"(?:activity_)?id"\s*:\s*"?(\d{5,9})"?', snippet))
 
+        raw_ids.extend(re.findall(r'"activity_?[iI]d"\s*:\s*"?(\d{5,9})"?', text))
+        raw_ids.extend(re.findall(r"activity_id=(\d{5,9})", text))
+
         exclude = {SITE_ID, PROJECT_ID, 1002558}
-        candidates = [int(x) for x in dict.fromkeys(raw_ids) if int(x) not in exclude]
+        candidates = [int(x) for x in dict.fromkeys(raw_ids) if int(x) not in exclude][:12]
         print(f"🔎 首頁掃描到候選活動編號：{candidates}")
         return candidates
     except Exception as e:
@@ -214,7 +231,10 @@ def verify_sign_in_activities(
             f"?page_size=10&site_id={SITE_ID}&page_no=1&activity_id={cid}"
         )
         try:
-            resp = request_with_retry(session, "GET", url, headers=headers)
+            # 驗證階段不重試太久，避免卡住
+            resp = request_with_retry(
+                session, "GET", url, max_retries=2, base_wait=8, headers=headers
+            )
             if resp.ok:
                 body = resp.json()
                 if body.get("code") == 1:
@@ -248,7 +268,9 @@ def login_player(session: requests.Session, player_id: str, server_id: str) -> s
         "server_id": server_id,
         "device": "pc",
     }
-    login_resp = request_with_retry(session, "POST", login_url, json=login_payload)
+    login_resp = request_with_retry(
+        session, "POST", login_url, max_retries=3, base_wait=12, json=login_payload
+    )
     login_resp.raise_for_status()
     token = extract_token(login_resp, session)
     if not token:
@@ -274,7 +296,9 @@ def checkin_activities(
             "site_id": SITE_ID,
             "activity_id": act_id,
         }
-        resp = request_with_retry(session, "POST", checkin_url, headers=headers, json=payload)
+        resp = request_with_retry(
+            session, "POST", checkin_url, max_retries=3, base_wait=10, headers=headers, json=payload
+        )
         try:
             data = resp.json()
             code = data.get("code")
@@ -310,6 +334,7 @@ def redeem_gift_codes(
 
     succeeded = []
     skipped = 0
+    rate_limited = 0
 
     for i, code in enumerate(gift_codes):
         payload = {
@@ -317,21 +342,27 @@ def redeem_gift_codes(
             "redemption_code": code,
         }
         try:
-            resp = request_with_retry(session, "POST", redeem_url, headers=headers, json=payload)
-            data = resp.json()
-            if data.get("code") == 1:
-                succeeded.append(code)
+            resp = request_with_retry(
+                session, "POST", redeem_url, max_retries=2, base_wait=8, headers=headers, json=payload
+            )
+            if resp.status_code == 429:
+                rate_limited += 1
             else:
-                skipped += 1
+                data = resp.json()
+                if data.get("code") == 1:
+                    succeeded.append(code)
+                else:
+                    skipped += 1
         except Exception:
             skipped += 1
 
         if i < len(gift_codes) - 1:
-            time.sleep(random.uniform(1.5, 2.5))
+            time.sleep(random.uniform(2.0, 3.0))
 
+    extra = f"，限流跳過 {rate_limited}" if rate_limited else ""
     if succeeded:
-        return f" ｜ 🎁領到 {len(succeeded)} 組({', '.join(succeeded)})，略過 {skipped}"
-    return f" ｜ 🎁無新碼可領(略過 {skipped})"
+        return f" ｜ 🎁領到 {len(succeeded)} 組({', '.join(succeeded)})，略過 {skipped}{extra}"
+    return f" ｜ 🎁無新碼可領(略過 {skipped}{extra})"
 
 
 def main():
@@ -340,6 +371,7 @@ def main():
         print("❌ 找不到任何帳號設定，請檢查 Secrets 中的 ACCOUNTS 或 PLAYER_ID/SERVER_ID。")
         raise SystemExit(1)
 
+    print(f"🚀 開始執行，共 {len(accounts)} 個帳號")
     candidate_ids = fetch_candidate_activity_ids()
     gift_codes = fetch_gift_codes()
     active_ids: list[int] | None = None
@@ -348,6 +380,7 @@ def main():
     has_error = False
 
     for idx, (pid, sid) in enumerate(accounts):
+        print(f"▶ [{idx + 1}/{len(accounts)}] 正在處理帳號 `{pid}` ({sid})...")
         session = requests.Session()
         session.headers.update(BASE_HEADERS)
         try:
