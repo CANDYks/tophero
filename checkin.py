@@ -1,36 +1,338 @@
-name: Daily Check-in
+import os
+import random
+import re
+import sys
+import time
+import urllib.parse
+import requests
 
-on:
-  schedule:
-    - cron: "37 0 * * *" # 台灣時間 08:37（避開整點尖峰）
-    - cron: "43 4 * * *" # 台灣時間 12:43（雙保險防漏簽）
-  workflow_dispatch:
-    inputs:
-      codes:
-        description: "手動領取禮包碼（多組用逗號隔開，留空則只執行簽到）"
-        required: false
-        default: ""
+# 開啟即時輸出，讓 GitHub Actions 立刻顯示進度
+try:
+    sys.stdout.reconfigure(line_buffering=True)
+except Exception:
+    pass
 
-jobs:
-  checkin:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+SITE_ID = 1028526
+PROJECT_ID = 1028637
+FALLBACK_ACTIVITY_IDS = [1113663, 1113434]
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
+DISCORD_WEBHOOK = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
+MANUAL_CODES_RAW = os.environ.get("MANUAL_CODES", "").strip()
 
-      - name: Install dependencies
-        run: pip install requests
+BASE_HEADERS = {
+    "accept": "application/json, text/plain, */*",
+    "accept-language": "zh-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7",
+    "content-type": "application/json",
+    "origin": "https://store.topheroes.com",
+    "referer": "https://store.topheroes.com/tw",
+    "user-agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/157.0.0.0 Safari/537.36"
+    ),
+}
 
-      - name: Run check-in script
-        env:
-          ACCOUNTS: ${{ secrets.ACCOUNTS }}
-          PLAYER_ID: ${{ secrets.PLAYER_ID }}
-          SERVER_ID: ${{ secrets.SERVER_ID }}
-          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
-          MANUAL_CODES: ${{ github.event.inputs.codes }}
-        run: python checkin.py
+JWT_PATTERN = re.compile(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
+
+
+def notify_discord(message: str):
+    if not DISCORD_WEBHOOK:
+        return
+    chunk_size = 1800
+    for i in range(0, len(message), chunk_size):
+        try:
+            requests.post(
+                DISCORD_WEBHOOK,
+                json={"content": message[i : i + chunk_size]},
+                timeout=10,
+            )
+        except Exception as e:
+            print(f"Discord 通知發送失敗: {e}")
+
+
+def request_with_retry(
+    session: requests.Session,
+    method: str,
+    url: str,
+    max_retries: int = 3,
+    base_wait: int = 12,
+    **kwargs,
+):
+    for attempt in range(1, max_retries + 1):
+        resp = session.request(method, url, timeout=15, **kwargs)
+        if resp.status_code != 429 or attempt == max_retries:
+            return resp
+        retry_after = resp.headers.get("Retry-After")
+        wait_sec = (
+            min(int(retry_after), 30)
+            if (retry_after and retry_after.isdigit())
+            else base_wait * attempt
+        )
+        print(f"⏳ 觸發頻率限制 (429)，等待 {wait_sec} 秒後重試 ({attempt}/{max_retries - 1})...")
+        time.sleep(wait_sec)
+    return resp
+
+
+def extract_token(resp: requests.Response, session: requests.Session) -> str:
+    for v in session.cookies.values():
+        m = JWT_PATTERN.search(urllib.parse.unquote(str(v)))
+        if m:
+            return m.group(0)
+    for v in resp.headers.values():
+        m = JWT_PATTERN.search(urllib.parse.unquote(str(v)))
+        if m:
+            return m.group(0)
+    m = JWT_PATTERN.search(resp.text)
+    return m.group(0) if m else ""
+
+
+def load_accounts() -> list[tuple[str, str]]:
+    accounts = []
+    raw_accounts = os.environ.get("ACCOUNTS", "").strip()
+    if raw_accounts:
+        for line in re.split(r"[\n,]+", raw_accounts):
+            line = line.strip()
+            if ":" in line:
+                pid, sid = line.split(":", 1)
+                if pid.strip() and sid.strip():
+                    accounts.append((pid.strip(), sid.strip()))
+    else:
+        pid = os.environ.get("PLAYER_ID", "").strip()
+        sid = os.environ.get("SERVER_ID", "").strip()
+        if pid and sid:
+            accounts.append((pid, sid))
+    return accounts
+
+
+def parse_manual_codes() -> list[str]:
+    if not MANUAL_CODES_RAW:
+        return []
+    codes = [c.strip() for c in re.split(r"[\s,，]+", MANUAL_CODES_RAW) if c.strip()]
+    return list(dict.fromkeys(codes))
+
+
+def fetch_candidate_activity_ids() -> list[int]:
+    """從官網首頁 HTML 撈出可能的簽到活動編號"""
+    try:
+        resp = requests.get(
+            "https://store.topheroes.com/tw",
+            headers={
+                "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "accept-language": "zh-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7",
+                "cookie": "lang=tw",
+                "user-agent": BASE_HEADERS["user-agent"],
+            },
+            timeout=15,
+        )
+        resp.raise_for_status()
+        text = resp.text.replace('\\"', '"')
+
+        raw_ids: list[str] = []
+        for m in re.finditer(r"(?:sign[-_]?in|signIn|簽到)", text, re.IGNORECASE):
+            snippet = text[max(0, m.start() - 250) : m.end() + 250]
+            raw_ids.extend(re.findall(r'"(?:activity_)?id"\s*:\s*"?(\d{5,9})"?', snippet))
+
+        raw_ids.extend(re.findall(r'"activity_?[iI]d"\s*:\s*"?(\d{5,9})"?', text))
+        raw_ids.extend(re.findall(r"activity_id=(\d{5,9})", text))
+
+        exclude = {SITE_ID, PROJECT_ID, 1002558}
+        candidates = [int(x) for x in dict.fromkeys(raw_ids) if int(x) not in exclude][:12]
+        return candidates
+    except Exception as e:
+        print(f"⚠️ 掃描官網首頁失敗：{e}")
+        return []
+
+
+def verify_sign_in_activities(
+    session: requests.Session, token: str, candidates: list[int]
+) -> list[int]:
+    if not candidates:
+        return FALLBACK_ACTIVITY_IDS
+
+    headers = {
+        "authorization": f"Bearer {token}",
+        "cookie": f"lang=tw; site-token=Bearer%20{token}",
+    }
+    valid_ids = []
+
+    for cid in candidates:
+        url = (
+            "https://store.topheroes.com/api/v2/store/sale/biz/sign-in-list"
+            f"?page_size=10&site_id={SITE_ID}&page_no=1&activity_id={cid}"
+        )
+        try:
+            resp = request_with_retry(
+                session, "GET", url, max_retries=2, base_wait=8, headers=headers
+            )
+            if resp.ok:
+                body = resp.json()
+                if body.get("code") == 1:
+                    data = body.get("data")
+                    has_items = (isinstance(data, list) and len(data) > 0) or (
+                        isinstance(data, dict)
+                        and any(isinstance(v, list) and len(v) > 0 for v in data.values())
+                    )
+                    if has_items:
+                        valid_ids.append(cid)
+        except Exception:
+            pass
+        time.sleep(0.8)
+
+    if valid_ids:
+        print(f"✅ 自動確認當期有效簽到活動：{valid_ids}")
+        return valid_ids
+
+    return FALLBACK_ACTIVITY_IDS
+
+
+def login_player(session: requests.Session, player_id: str, server_id: str) -> str:
+    login_url = "https://store.topheroes.com/api/v2/store/login/player"
+    login_payload = {
+        "site_id": SITE_ID,
+        "player_id": player_id,
+        "server_id": server_id,
+        "device": "pc",
+    }
+    login_resp = request_with_retry(
+        session, "POST", login_url, max_retries=3, base_wait=12, json=login_payload
+    )
+    login_resp.raise_for_status()
+    token = extract_token(login_resp, session)
+    if not token:
+        raise RuntimeError(f"登入失敗，找不到 Token：{login_resp.text[:150]}")
+    return token
+
+
+def checkin_activities(
+    session: requests.Session, token: str, activity_ids: list[int]
+) -> tuple[bool, str]:
+    checkin_url = "https://store.topheroes.com/api/v2/store/sale/biz/sign-in/gift/receive"
+    headers = {
+        "authorization": f"Bearer {token}",
+        "cookie": f"lang=tw; site-token=Bearer%20{token}",
+    }
+
+    details = []
+    all_ok = True
+
+    for i, act_id in enumerate(activity_ids):
+        payload = {
+            "sign_in_type": 1,
+            "site_id": SITE_ID,
+            "activity_id": act_id,
+        }
+        resp = request_with_retry(
+            session, "POST", checkin_url, max_retries=3, base_wait=10, headers=headers, json=payload
+        )
+        try:
+            data = resp.json()
+            code = data.get("code")
+            msg = data.get("message") or data.get("data") or ""
+            if code == 1:
+                details.append(f"[{act_id}] ✅成功")
+            elif code == 10003:
+                details.append(f"[{act_id}] ⏭️已簽到/略過")
+            else:
+                all_ok = False
+                details.append(f"[{act_id}] ⚠️code={code}({msg})")
+        except Exception:
+            all_ok = False
+            details.append(f"[{act_id}] ❌HTTP {resp.status_code}")
+
+        if i < len(activity_ids) - 1:
+            time.sleep(1.5)
+
+    return all_ok, " ｜ ".join(details)
+
+
+def redeem_manual_codes(
+    session: requests.Session, token: str, gift_codes: list[str]
+) -> str:
+    if not gift_codes:
+        return ""
+
+    redeem_url = "https://store.topheroes.com/api/v2/store/redemption/redeem"
+    headers = {
+        "authorization": f"Bearer {token}",
+        "cookie": f"lang=tw; site-token=Bearer%20{token}",
+    }
+
+    parts = []
+    for i, code in enumerate(gift_codes):
+        payload = {
+            "project_id": PROJECT_ID,
+            "redemption_code": code,
+        }
+        try:
+            resp = request_with_retry(
+                session, "POST", redeem_url, max_retries=3, base_wait=10, headers=headers, json=payload
+            )
+            if resp.status_code == 429:
+                parts.append(f"{code}:⏳限流")
+            else:
+                data = resp.json()
+                code_val = data.get("code")
+                msg = data.get("message") or data.get("msg") or ""
+                if code_val == 1:
+                    parts.append(f"{code}:✅成功")
+                else:
+                    parts.append(f"{code}:⏭️code={code_val}({msg})")
+        except Exception as e:
+            parts.append(f"{code}:❌錯誤({e})")
+
+        if i < len(gift_codes) - 1:
+            time.sleep(random.uniform(5.5, 7.5))
+
+    return " ｜ 🎁 " + ", ".join(parts)
+
+
+def main():
+    accounts = load_accounts()
+    if not accounts:
+        print("❌ 找不到任何帳號設定，請檢查 Secrets 中的 ACCOUNTS 或 PLAYER_ID/SERVER_ID。")
+        raise SystemExit(1)
+
+    gift_codes = parse_manual_codes()
+    print(f"🚀 開始執行，共 {len(accounts)} 個帳號" + (f"，手動禮包碼：{gift_codes}" if gift_codes else "（純簽到）"))
+
+    candidate_ids = fetch_candidate_activity_ids()
+    active_ids: list[int] | None = None
+
+    results = []
+    has_error = False
+
+    for idx, (pid, sid) in enumerate(accounts):
+        print(f"▶ [{idx + 1}/{len(accounts)}] 正在處理帳號 `{pid}` ({sid})...")
+        session = requests.Session()
+        session.headers.update(BASE_HEADERS)
+        try:
+            token = login_player(session, pid, sid)
+            if active_ids is None:
+                active_ids = verify_sign_in_activities(session, token, candidate_ids)
+
+            ok, detail = checkin_activities(session, token, active_ids)
+            redeem_summary = redeem_manual_codes(session, token, gift_codes)
+
+            status = "✅" if ok else "⚠️"
+            if not ok:
+                has_error = True
+            line = f"{status} 帳號 `{pid}` ({sid})：{detail}{redeem_summary}"
+        except Exception as e:
+            has_error = True
+            line = f"❌ 帳號 `{pid}` ({sid}) 執行錯誤：{e}"
+
+        print(line)
+        results.append(line)
+
+        if idx < len(accounts) - 1:
+            time.sleep(random.uniform(8, 11))
+
+    header = f"🎮 **王國之歌自動簽到結果**（簽到：`{active_ids}`）\n"
+    notify_discord(header + "\n".join(results))
+
+    if has_error:
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()
