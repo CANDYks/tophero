@@ -1,3 +1,5 @@
+import hashlib
+import json
 import os
 import random
 import re
@@ -15,6 +17,8 @@ except Exception:
 SITE_ID = 1028526
 PROJECT_ID = 1028637
 FALLBACK_ACTIVITY_IDS = [1113663, 1113434]
+AUTO_CODES_URL = "https://autopheroes.space/api/public/state"
+REDEEM_CACHE_FILE = "redeemed_codes.json"
 COOLDOWN_MINUTES = 15  # 遇到 code=10017 時等待的分鐘數
 
 DISCORD_WEBHOOK = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
@@ -34,11 +38,38 @@ BASE_HEADERS = {
 }
 
 JWT_PATTERN = re.compile(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
+GLOBAL_INVALID_KEYWORDS = ("過期", "过期", "expired", "不存在", "無效", "无效", "invalid")
 
 
 def mask_uid(pid: str) -> str:
     """遮蔽 UID，只保留後四碼保護隱私"""
     return f"****{pid[-4:]}" if len(pid) > 4 else "****"
+
+
+def cache_key_for(pid: str) -> str:
+    """將 UID 雜湊後作為快取鍵，避免快取檔存有原始 UID"""
+    return hashlib.sha256(pid.encode("utf-8")).hexdigest()[:16]
+
+
+def load_redeem_cache() -> dict[str, list[str]]:
+    if not os.path.exists(REDEEM_CACHE_FILE):
+        return {}
+    try:
+        with open(REDEEM_CACHE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            if isinstance(data, dict):
+                return data
+    except Exception as e:
+        print(f"⚠️ 讀取禮包碼快取失敗，將重新建立：{e}")
+    return {}
+
+
+def save_redeem_cache(cache: dict[str, list[str]]):
+    try:
+        with open(REDEEM_CACHE_FILE, "w", encoding="utf-8") as f:
+            json.dump(cache, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        print(f"⚠️ 寫入禮包碼快取失敗：{e}")
 
 
 def notify_discord(message: str):
@@ -57,7 +88,7 @@ def notify_discord(message: str):
 
 
 def sleep_with_heartbeat(total_minutes: int, step_minutes: int = 5):
-    """分段等待並印出剩餘時間，避免畫面久沒動靜"""
+    """分段等待並印出剩餘時間"""
     remaining = total_minutes
     while remaining > 0:
         chunk = min(step_minutes, remaining)
@@ -121,11 +152,37 @@ def load_accounts() -> list[tuple[str, str]]:
     return accounts
 
 
-def parse_manual_codes() -> list[str]:
-    if not MANUAL_CODES_RAW:
-        return []
-    codes = [c.strip() for c in re.split(r"[\s,，]+", MANUAL_CODES_RAW) if c.strip()]
-    return list(dict.fromkeys(codes))
+def fetch_gift_codes() -> tuple[list[str], set[str]]:
+    """合併手動輸入與 autopheroes.space 最新 10 筆中的 active 禮包碼"""
+    manual_codes = [
+        c.strip() for c in re.split(r"[\s,，]+", MANUAL_CODES_RAW) if c.strip()
+    ]
+    codes = list(manual_codes)
+
+    try:
+        resp = requests.get(
+            AUTO_CODES_URL,
+            headers={
+                "accept": "application/json, */*",
+                "user-agent": BASE_HEADERS["user-agent"],
+            },
+            timeout=15,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        raw_codes = data.get("codes", [])
+        # 只看最新前 10 筆（與首頁同步），並嚴格過濾 active == True
+        auto_codes = [
+            str(item["code"]).strip()
+            for item in raw_codes[:10]
+            if isinstance(item, dict) and item.get("active") is True and item.get("code")
+        ]
+        codes.extend(auto_codes)
+        print(f"🎁 從 autopheroes.space 抓到 {len(auto_codes)} 組最新有效碼：{auto_codes}")
+    except Exception as e:
+        print(f"⚠️ 抓取 autopheroes.space 禮包碼失敗：{e}")
+
+    return list(dict.fromkeys(codes)), set(manual_codes)
 
 
 def fetch_candidate_activity_ids() -> list[int]:
@@ -153,8 +210,7 @@ def fetch_candidate_activity_ids() -> list[int]:
         raw_ids.extend(re.findall(r"activity_id=(\d{5,9})", text))
 
         exclude = {SITE_ID, PROJECT_ID, 1002558}
-        candidates = [int(x) for x in dict.fromkeys(raw_ids) if int(x) not in exclude][:12]
-        return candidates
+        return [int(x) for x in dict.fromkeys(raw_ids) if int(x) not in exclude][:12]
     except Exception as e:
         print(f"⚠️ 掃描官網首頁失敗：{e}")
         return []
@@ -262,11 +318,28 @@ def checkin_activities(
     return all_ok, " ｜ ".join(details)
 
 
-def redeem_manual_codes(
-    session: requests.Session, token: str, gift_codes: list[str]
+def redeem_gift_codes(
+    session: requests.Session,
+    token: str,
+    player_id: str,
+    gift_codes: list[str],
+    manual_codes: set[str],
+    cache: dict[str, list[str]],
+    global_invalid_codes: set[str],
 ) -> str:
     if not gift_codes:
         return ""
+
+    ckey = cache_key_for(player_id)
+    done_set = set(cache.get(ckey, []))
+
+    pending = [
+        c
+        for c in gift_codes
+        if (c in manual_codes) or (c not in done_set and c not in global_invalid_codes)
+    ]
+    if not pending:
+        return " ｜ 🎁無新碼(已全數處理)"
 
     redeem_url = "https://store.topheroes.com/api/v2/store/redemption/redeem"
     headers = {
@@ -275,9 +348,9 @@ def redeem_manual_codes(
     }
 
     parts = []
-    max_cooldown_retries = 2  # 單一禮包碼遇到 10017 最多等 15 分鐘重試 2 次
+    max_cooldown_retries = 2  # 遇到 10017 最多等 15 分鐘重試 2 次
 
-    for i, code in enumerate(gift_codes):
+    for i, code in enumerate(pending):
         payload = {
             "project_id": PROJECT_ID,
             "redemption_code": code,
@@ -304,9 +377,11 @@ def redeem_manual_codes(
                 msg = str(data.get("message") or data.get("msg") or "")
 
                 if code_val == 1:
+                    done_set.add(code)
                     result_text = f"{code}:✅成功"
                     break
                 elif code_val == 80006:
+                    done_set.add(code)
                     result_text = f"{code}:⏭️已領過"
                     break
                 elif code_val == 10017 or "操作频繁" in msg or "操作頻繁" in msg:
@@ -317,10 +392,15 @@ def redeem_manual_codes(
                         )
                         sleep_with_heartbeat(COOLDOWN_MINUTES)
                         continue
-                    result_text = f"{code}:⏳冷卻逾時(10017)"
+                    # 逾時仍受限，不寫入快取，下次排程自動補領
+                    result_text = f"{code}:⏳冷卻逾時(留待下次補領)"
                     break
                 else:
+                    done_set.add(code)
                     result_text = f"{code}:⏭️code={code_val}({msg})"
+                    if any(k in msg.lower() for k in GLOBAL_INVALID_KEYWORDS):
+                        global_invalid_codes.add(code)
+                        print(f"   ℹ️ 禮包碼 {code} 已過期/無效({msg})，後續帳號自動略過")
                     break
             except Exception as e:
                 result_text = f"{code}:❌錯誤({e})"
@@ -328,9 +408,10 @@ def redeem_manual_codes(
 
         parts.append(result_text)
 
-        if i < len(gift_codes) - 1:
+        if i < len(pending) - 1:
             time.sleep(random.uniform(5.5, 7.5))
 
+    cache[ckey] = sorted(done_set)
     return " ｜ 🎁 " + ", ".join(parts)
 
 
@@ -340,11 +421,11 @@ def main():
         print("❌ 找不到任何帳號設定，請檢查 Secrets 中的 ACCOUNTS 或 PLAYER_ID/SERVER_ID。")
         raise SystemExit(1)
 
-    gift_codes = parse_manual_codes()
-    print(
-        f"🚀 開始執行，共 {len(accounts)} 個帳號"
-        + (f"，手動禮包碼：{gift_codes}" if gift_codes else "（純簽到）")
-    )
+    redeem_cache = load_redeem_cache()
+    global_invalid_codes: set[str] = set()
+
+    gift_codes, manual_codes = fetch_gift_codes()
+    print(f"🚀 開始執行，共 {len(accounts)} 個帳號，本次檢查 {len(gift_codes)} 組禮包碼")
 
     candidate_ids = fetch_candidate_activity_ids()
     active_ids: list[int] | None = None
@@ -352,34 +433,46 @@ def main():
     results = []
     has_error = False
 
-    for idx, (pid, sid) in enumerate(accounts):
-        masked = mask_uid(pid)
-        print(f"▶ [{idx + 1}/{len(accounts)}] 正在處理帳號 `{masked}`...")
-        session = requests.Session()
-        session.headers.update(BASE_HEADERS)
-        try:
-            token = login_player(session, pid, sid)
-            if active_ids is None:
-                active_ids = verify_sign_in_activities(session, token, candidate_ids)
+    try:
+        for idx, (pid, sid) in enumerate(accounts):
+            masked = mask_uid(pid)
+            print(f"▶ [{idx + 1}/{len(accounts)}] 正在處理帳號 `{masked}`...")
+            session = requests.Session()
+            session.headers.update(BASE_HEADERS)
+            try:
+                token = login_player(session, pid, sid)
+                if active_ids is None:
+                    active_ids = verify_sign_in_activities(session, token, candidate_ids)
 
-            ok, detail = checkin_activities(session, token, active_ids)
-            redeem_summary = redeem_manual_codes(session, token, gift_codes)
+                ok, detail = checkin_activities(session, token, active_ids)
+                redeem_summary = redeem_gift_codes(
+                    session,
+                    token,
+                    pid,
+                    gift_codes,
+                    manual_codes,
+                    redeem_cache,
+                    global_invalid_codes,
+                )
 
-            status = "✅" if ok else "⚠️"
-            if not ok:
+                status = "✅" if ok else "⚠️"
+                if not ok:
+                    has_error = True
+                line = f"{status} 帳號 `{masked}`：{detail}{redeem_summary}"
+            except Exception as e:
                 has_error = True
-            line = f"{status} 帳號 `{masked}`：{detail}{redeem_summary}"
-        except Exception as e:
-            has_error = True
-            line = f"❌ 帳號 `{masked}` 執行錯誤：{e}"
+                line = f"❌ 帳號 `{masked}` 執行錯誤：{e}"
 
-        print(line)
-        results.append(line)
+            print(line)
+            results.append(line)
 
-        if idx < len(accounts) - 1:
-            time.sleep(random.uniform(8, 11))
+            if idx < len(accounts) - 1:
+                time.sleep(random.uniform(8, 11))
+    finally:
+        # 即使中途取消或逾時，仍會保存已處理的進度
+        save_redeem_cache(redeem_cache)
 
-    header = f"🎮 **王國之歌自動簽到結果**（簽到：`{active_ids}`）\n"
+    header = f"🎮 **王國之歌自動簽到＆禮包碼結果**（簽到：`{active_ids}`）\n"
     notify_discord(header + "\n".join(results))
 
     if has_error:
