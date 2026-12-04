@@ -3,11 +3,11 @@ name: Daily Check-in
 on:
   schedule:
     - cron: "37 0 * * *" # 台灣時間 08:37（避開整點尖峰）
-    - cron: "43 4 * * *" # 台灣時間 12:43（雙保險，順便撿上午新出的禮包碼）
+    - cron: "43 4 * * *" # 台灣時間 12:43（雙保險防漏簽）
   workflow_dispatch:
     inputs:
       codes:
-        description: "手動補領禮包碼（多組用逗號隔開，留空則只領自動抓取的）"
+        description: "手動領取禮包碼（多組用逗號隔開，留空則只執行簽到）"
         required: false
         default: ""
 
@@ -26,14 +26,6 @@ jobs:
       - name: Install dependencies
         run: pip install requests
 
-      - name: Restore redeemed codes cache
-        uses: actions/cache/restore@v4
-        with:
-          path: redeemed_codes.json
-          key: redeemed-codes-${{ github.run_id }}
-          restore-keys: |
-            redeemed-codes-
-
       - name: Run check-in script
         env:
           ACCOUNTS: ${{ secrets.ACCOUNTS }}
@@ -42,10 +34,3 @@ jobs:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           MANUAL_CODES: ${{ github.event.inputs.codes }}
         run: python checkin.py
-
-      - name: Save redeemed codes cache
-        if: always()
-        uses: actions/cache/save@v4
-        with:
-          path: redeemed_codes.json
-          key: redeemed-codes-${{ github.run_id }}
