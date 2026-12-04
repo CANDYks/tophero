@@ -19,7 +19,11 @@ PROJECT_ID = 1028637
 FALLBACK_ACTIVITY_IDS = [1113663, 1113434]
 AUTO_CODES_URL = "https://autopheroes.space/api/public/state"
 REDEEM_CACHE_FILE = "redeemed_codes.json"
-COOLDOWN_MINUTES = 15  # 遇到 code=10017 時等待的分鐘數
+
+COOLDOWN_10017_MINUTES = 11  # 單帳操作頻繁 (10017) 等待分鐘數
+COOLDOWN_429_MINUTES = 11     # IP 限流 (429) 休眠分鐘數
+MAX_IP_COOLDOWNS = 6         # 單輪最多因 429 休眠幾次
+MAX_RUN_SECONDS = 5 * 3600   # 最多跑 5 小時，避免撞到 GitHub 6 小時強殺導致快取沒存
 
 DISCORD_WEBHOOK = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
 MANUAL_CODES_RAW = os.environ.get("MANUAL_CODES", "").strip()
@@ -38,7 +42,16 @@ BASE_HEADERS = {
 }
 
 JWT_PATTERN = re.compile(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
-GLOBAL_INVALID_KEYWORDS = ("過期", "过期", "expired", "不存在", "無效", "无效", "invalid")
+GLOBAL_INVALID_KEYWORDS = (
+    "過期",
+    "过期",
+    "expired",
+    "不存在",
+    "does not exist",
+    "無效",
+    "无效",
+    "invalid",
+)
 
 
 def mask_uid(pid: str) -> str:
@@ -96,6 +109,10 @@ def sleep_with_heartbeat(total_minutes: int, step_minutes: int = 5):
         remaining -= chunk
         if remaining > 0:
             print(f"   ⏳ 冷卻中，還剩 {remaining} 分鐘...")
+
+
+def is_time_nearly_up(start_time: float, extra_seconds: int = 0) -> bool:
+    return (time.monotonic() - start_time + extra_seconds) >= MAX_RUN_SECONDS
 
 
 def request_with_retry(
@@ -171,7 +188,6 @@ def fetch_gift_codes() -> tuple[list[str], set[str]]:
         resp.raise_for_status()
         data = resp.json()
         raw_codes = data.get("codes", [])
-        # 只看最新前 10 筆（與首頁同步），並嚴格過濾 active == True
         auto_codes = [
             str(item["code"]).strip()
             for item in raw_codes[:10]
@@ -326,6 +342,8 @@ def redeem_gift_codes(
     manual_codes: set[str],
     cache: dict[str, list[str]],
     global_invalid_codes: set[str],
+    ip_state: dict[str, int],
+    start_time: float,
 ) -> str:
     if not gift_codes:
         return ""
@@ -336,7 +354,7 @@ def redeem_gift_codes(
     pending = [
         c
         for c in gift_codes
-        if (c in manual_codes) or (c not in done_set and c not in global_invalid_codes)
+        if c not in global_invalid_codes and ((c in manual_codes) or (c not in done_set))
     ]
     if not pending:
         return " ｜ 🎁無新碼(已全數處理)"
@@ -348,30 +366,56 @@ def redeem_gift_codes(
     }
 
     parts = []
-    max_cooldown_retries = 2  # 遇到 10017 最多等 15 分鐘重試 2 次
+    consecutive_429 = 0
+    max_10017_retries = 2
 
     for i, code in enumerate(pending):
+        if is_time_nearly_up(start_time):
+            parts.append("⏱️達安全時限(其餘留待下次補領)")
+            break
+
         payload = {
             "project_id": PROJECT_ID,
             "redemption_code": code,
         }
         result_text = None
+        cd_10017_count = 0
+        ip_429_retries_for_code = 0
 
-        for cd_attempt in range(max_cooldown_retries + 1):
+        while True:
             try:
                 resp = request_with_retry(
                     session,
                     "POST",
                     redeem_url,
-                    max_retries=3,
+                    max_retries=2,
                     base_wait=10,
                     headers=headers,
                     json=payload,
                 )
                 if resp.status_code == 429:
+                    consecutive_429 += 1
+                    # 連續撞到 3 次 429 且尚有冷卻額度，休眠 3 分鐘後重試同一組碼
+                    if (
+                        consecutive_429 >= 3
+                        and ip_429_retries_for_code < 1
+                        and ip_state["cooldowns"] < MAX_IP_COOLDOWNS
+                        and not is_time_nearly_up(start_time, COOLDOWN_429_MINUTES * 60)
+                    ):
+                        ip_state["cooldowns"] += 1
+                        ip_429_retries_for_code += 1
+                        consecutive_429 = 0
+                        print(
+                            f"   😴 連續觸發 429，休眠 {COOLDOWN_429_MINUTES} 分鐘等 IP 解鎖 "
+                            f"({ip_state['cooldowns']}/{MAX_IP_COOLDOWNS})..."
+                        )
+                        sleep_with_heartbeat(COOLDOWN_429_MINUTES, step_minutes=1)
+                        continue
+
                     result_text = f"{code}:⏳限流(429)"
                     break
 
+                consecutive_429 = 0
                 data = resp.json()
                 code_val = data.get("code")
                 msg = str(data.get("message") or data.get("msg") or "")
@@ -384,23 +428,33 @@ def redeem_gift_codes(
                     done_set.add(code)
                     result_text = f"{code}:⏭️已領過"
                     break
+                elif code_val == 10015 or any(
+                    k in msg.lower() for k in GLOBAL_INVALID_KEYWORDS
+                ):
+                    done_set.add(code)
+                    global_invalid_codes.add(code)
+                    result_text = f"{code}:⏭️無效/過期"
+                    print(
+                        f"   ℹ️ 禮包碼 {code} 已過期/無效 (code={code_val}, {msg})，後續帳號自動略過"
+                    )
+                    break
                 elif code_val == 10017 or "操作频繁" in msg or "操作頻繁" in msg:
-                    if cd_attempt < max_cooldown_retries:
+                    if (
+                        cd_10017_count < max_10017_retries
+                        and not is_time_nearly_up(start_time, COOLDOWN_10017_MINUTES * 60)
+                    ):
+                        cd_10017_count += 1
                         print(
                             f"   ⏳ [{code}] 觸發操作頻繁 (code=10017)，"
-                            f"等待 {COOLDOWN_MINUTES} 分鐘後重試 ({cd_attempt + 1}/{max_cooldown_retries})..."
+                            f"等待 {COOLDOWN_10017_MINUTES} 分鐘後重試 ({cd_10017_count}/{max_10017_retries})..."
                         )
-                        sleep_with_heartbeat(COOLDOWN_MINUTES)
+                        sleep_with_heartbeat(COOLDOWN_10017_MINUTES, step_minutes=5)
                         continue
-                    # 逾時仍受限，不寫入快取，下次排程自動補領
                     result_text = f"{code}:⏳冷卻逾時(留待下次補領)"
                     break
                 else:
                     done_set.add(code)
                     result_text = f"{code}:⏭️code={code_val}({msg})"
-                    if any(k in msg.lower() for k in GLOBAL_INVALID_KEYWORDS):
-                        global_invalid_codes.add(code)
-                        print(f"   ℹ️ 禮包碼 {code} 已過期/無效({msg})，後續帳號自動略過")
                     break
             except Exception as e:
                 result_text = f"{code}:❌錯誤({e})"
@@ -409,13 +463,14 @@ def redeem_gift_codes(
         parts.append(result_text)
 
         if i < len(pending) - 1:
-            time.sleep(random.uniform(5.5, 7.5))
+            time.sleep(random.uniform(6.0, 8.0))
 
     cache[ckey] = sorted(done_set)
     return " ｜ 🎁 " + ", ".join(parts)
 
 
 def main():
+    start_time = time.monotonic()
     accounts = load_accounts()
     if not accounts:
         print("❌ 找不到任何帳號設定，請檢查 Secrets 中的 ACCOUNTS 或 PLAYER_ID/SERVER_ID。")
@@ -423,6 +478,7 @@ def main():
 
     redeem_cache = load_redeem_cache()
     global_invalid_codes: set[str] = set()
+    ip_state = {"cooldowns": 0}
 
     gift_codes, manual_codes = fetch_gift_codes()
     print(f"🚀 開始執行，共 {len(accounts)} 個帳號，本次檢查 {len(gift_codes)} 組禮包碼")
@@ -435,6 +491,10 @@ def main():
 
     try:
         for idx, (pid, sid) in enumerate(accounts):
+            if is_time_nearly_up(start_time):
+                print("⏱️ 已達 5 小時安全存檔時限，先保存進度，其餘帳號留待下次自動接續。")
+                break
+
             masked = mask_uid(pid)
             print(f"▶ [{idx + 1}/{len(accounts)}] 正在處理帳號 `{masked}`...")
             session = requests.Session()
@@ -453,6 +513,8 @@ def main():
                     manual_codes,
                     redeem_cache,
                     global_invalid_codes,
+                    ip_state,
+                    start_time,
                 )
 
                 status = "✅" if ok else "⚠️"
@@ -469,7 +531,7 @@ def main():
             if idx < len(accounts) - 1:
                 time.sleep(random.uniform(8, 11))
     finally:
-        # 即使中途取消或逾時，仍會保存已處理的進度
+        # 確保已處理的進度一定會存進快取
         save_redeem_cache(redeem_cache)
 
     header = f"🎮 **王國之歌自動簽到＆禮包碼結果**（簽到：`{active_ids}`）\n"
