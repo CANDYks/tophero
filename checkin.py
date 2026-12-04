@@ -15,6 +15,7 @@ except Exception:
 SITE_ID = 1028526
 PROJECT_ID = 1028637
 FALLBACK_ACTIVITY_IDS = [1113663, 1113434]
+COOLDOWN_MINUTES = 15  # 遇到 code=10017 時等待的分鐘數
 
 DISCORD_WEBHOOK = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
 MANUAL_CODES_RAW = os.environ.get("MANUAL_CODES", "").strip()
@@ -48,6 +49,17 @@ def notify_discord(message: str):
             )
         except Exception as e:
             print(f"Discord 通知發送失敗: {e}")
+
+
+def sleep_with_heartbeat(total_minutes: int, step_minutes: int = 5):
+    """分段等待並印出剩餘時間，避免畫面久沒動靜"""
+    remaining = total_minutes
+    while remaining > 0:
+        chunk = min(step_minutes, remaining)
+        time.sleep(chunk * 60)
+        remaining -= chunk
+        if remaining > 0:
+            print(f"   ⏳ 冷卻中，還剩 {remaining} 分鐘...")
 
 
 def request_with_retry(
@@ -258,27 +270,58 @@ def redeem_manual_codes(
     }
 
     parts = []
+    max_cooldown_retries = 2  # 單一禮包碼遇到 10017 最多等 15 分鐘重試 2 次
+
     for i, code in enumerate(gift_codes):
         payload = {
             "project_id": PROJECT_ID,
             "redemption_code": code,
         }
-        try:
-            resp = request_with_retry(
-                session, "POST", redeem_url, max_retries=3, base_wait=10, headers=headers, json=payload
-            )
-            if resp.status_code == 429:
-                parts.append(f"{code}:⏳限流")
-            else:
+        result_text = None
+
+        for cd_attempt in range(max_cooldown_retries + 1):
+            try:
+                resp = request_with_retry(
+                    session,
+                    "POST",
+                    redeem_url,
+                    max_retries=3,
+                    base_wait=10,
+                    headers=headers,
+                    json=payload,
+                )
+                if resp.status_code == 429:
+                    result_text = f"{code}:⏳限流(429)"
+                    break
+
                 data = resp.json()
                 code_val = data.get("code")
-                msg = data.get("message") or data.get("msg") or ""
+                msg = str(data.get("message") or data.get("msg") or "")
+
                 if code_val == 1:
-                    parts.append(f"{code}:✅成功")
+                    result_text = f"{code}:✅成功"
+                    break
+                elif code_val == 80006:
+                    result_text = f"{code}:⏭️已領過"
+                    break
+                elif code_val == 10017 or "操作频繁" in msg or "操作頻繁" in msg:
+                    if cd_attempt < max_cooldown_retries:
+                        print(
+                            f"   ⏳ [{code}] 觸發操作頻繁 (code=10017)，"
+                            f"等待 {COOLDOWN_MINUTES} 分鐘後重試 ({cd_attempt + 1}/{max_cooldown_retries})..."
+                        )
+                        sleep_with_heartbeat(COOLDOWN_MINUTES)
+                        continue
+                    result_text = f"{code}:⏳冷卻逾時(10017)"
+                    break
                 else:
-                    parts.append(f"{code}:⏭️code={code_val}({msg})")
-        except Exception as e:
-            parts.append(f"{code}:❌錯誤({e})")
+                    result_text = f"{code}:⏭️code={code_val}({msg})"
+                    break
+            except Exception as e:
+                result_text = f"{code}:❌錯誤({e})"
+                break
+
+        parts.append(result_text)
 
         if i < len(gift_codes) - 1:
             time.sleep(random.uniform(5.5, 7.5))
@@ -293,7 +336,10 @@ def main():
         raise SystemExit(1)
 
     gift_codes = parse_manual_codes()
-    print(f"🚀 開始執行，共 {len(accounts)} 個帳號" + (f"，手動禮包碼：{gift_codes}" if gift_codes else "（純簽到）"))
+    print(
+        f"🚀 開始執行，共 {len(accounts)} 個帳號"
+        + (f"，手動禮包碼：{gift_codes}" if gift_codes else "（純簽到）")
+    )
 
     candidate_ids = fetch_candidate_activity_ids()
     active_ids: list[int] | None = None
