@@ -36,6 +36,11 @@ BASE_HEADERS = {
 JWT_PATTERN = re.compile(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
 
 
+def mask_uid(pid: str) -> str:
+    """遮蔽 UID，只保留後四碼保護隱私"""
+    return f"****{pid[-4:]}" if len(pid) > 4 else "****"
+
+
 def notify_discord(message: str):
     if not DISCORD_WEBHOOK:
         return
@@ -348,7 +353,8 @@ def main():
     has_error = False
 
     for idx, (pid, sid) in enumerate(accounts):
-        print(f"▶ [{idx + 1}/{len(accounts)}] 正在處理帳號 `{pid}` ({sid})...")
+        masked = mask_uid(pid)
+        print(f"▶ [{idx + 1}/{len(accounts)}] 正在處理帳號 `{masked}`...")
         session = requests.Session()
         session.headers.update(BASE_HEADERS)
         try:
@@ -362,10 +368,10 @@ def main():
             status = "✅" if ok else "⚠️"
             if not ok:
                 has_error = True
-            line = f"{status} 帳號 `{pid}` ({sid})：{detail}{redeem_summary}"
+            line = f"{status} 帳號 `{masked}`：{detail}{redeem_summary}"
         except Exception as e:
             has_error = True
-            line = f"❌ 帳號 `{pid}` ({sid}) 執行錯誤：{e}"
+            line = f"❌ 帳號 `{masked}` 執行錯誤：{e}"
 
         print(line)
         results.append(line)
