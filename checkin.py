@@ -161,22 +161,22 @@ def _extract_codes_recursive(obj, found: list[str]):
                         found.append(candidate)
                         break
         for k, v in obj.items():
-            # 略過名稱明顯為過期／停用的區塊
             if any(w in str(k).lower() for w in ("inactive", "expired", "archived")):
                 continue
             if isinstance(v, (dict, list)):
                 _extract_codes_recursive(v, found)
 
 
-def fetch_gift_codes() -> list[str]:
-    """合併手動輸入與 autopheroes.space 的有效禮包碼"""
-    codes: list[str] = []
-
+def fetch_gift_codes() -> tuple[list[str], set[str]]:
+    """回傳 (合併後的禮包碼清單, 手動輸入的禮包碼集合)"""
+    manual_codes: list[str] = []
     if MANUAL_CODES_RAW:
         for c in re.split(r"[\s,，]+", MANUAL_CODES_RAW):
             c = c.strip()
             if c:
-                codes.append(c)
+                manual_codes.append(c)
+
+    codes = list(manual_codes)
 
     try:
         resp = requests.get(
@@ -200,7 +200,7 @@ def fetch_gift_codes() -> list[str]:
     except Exception as e:
         print(f"⚠️ 抓取 autopheroes.space 禮包碼失敗：{e}")
 
-    return list(dict.fromkeys(codes))
+    return list(dict.fromkeys(codes)), set(manual_codes)
 
 
 def fetch_candidate_activity_ids() -> list[int]:
@@ -348,14 +348,21 @@ def redeem_gift_codes(
     token: str,
     player_id: str,
     gift_codes: list[str],
+    manual_codes: set[str],
     cache: dict[str, list[str]],
     global_invalid_codes: set[str],
+    verbose: bool = False,
 ) -> str:
     if not gift_codes:
         return ""
 
     done_set = set(cache.get(player_id, []))
-    pending = [c for c in gift_codes if c not in done_set and c not in global_invalid_codes]
+    # 手動輸入的禮包碼一律強制重試，不受快取限制
+    pending = [
+        c
+        for c in gift_codes
+        if (c in manual_codes) or (c not in done_set and c not in global_invalid_codes)
+    ]
     if not pending:
         return " ｜ 🎁無新碼(已全數處理)"
 
@@ -379,6 +386,9 @@ def redeem_gift_codes(
             resp = request_with_retry(
                 session, "POST", redeem_url, max_retries=2, base_wait=10, headers=headers, json=payload
             )
+            if verbose or code in manual_codes:
+                print(f"   ↳ [{code}] HTTP {resp.status_code} | {resp.text[:200]}")
+
             if resp.status_code == 429:
                 rate_limited += 1
                 consecutive_429 += 1
@@ -392,7 +402,6 @@ def redeem_gift_codes(
                 data = resp.json()
                 code_val = data.get("code")
                 msg = str(data.get("message") or data.get("data") or "")
-                # 已成功送達並取得結果，記進快取避免以後重複送出
                 done_set.add(code)
                 if code_val == 1:
                     succeeded.append(code)
@@ -401,7 +410,9 @@ def redeem_gift_codes(
                     if any(k in msg.lower() for k in GLOBAL_INVALID_KEYWORDS):
                         global_invalid_codes.add(code)
                         print(f"   ℹ️ 禮包碼 {code} 已過期/無效({msg})，後續帳號自動略過")
-        except Exception:
+        except Exception as e:
+            if verbose or code in manual_codes:
+                print(f"   ↳ [{code}] 例外錯誤：{e}")
             skipped += 1
 
         if i < len(pending) - 1:
@@ -426,7 +437,7 @@ def main():
     global_invalid_codes: set[str] = set()
 
     candidate_ids = fetch_candidate_activity_ids()
-    gift_codes = fetch_gift_codes()
+    gift_codes, manual_codes = fetch_gift_codes()
     active_ids: list[int] | None = None
 
     results = []
@@ -444,7 +455,14 @@ def main():
 
                 ok, detail = checkin_activities(session, token, active_ids)
                 redeem_summary = redeem_gift_codes(
-                    session, token, pid, gift_codes, redeem_cache, global_invalid_codes
+                    session,
+                    token,
+                    pid,
+                    gift_codes,
+                    manual_codes,
+                    redeem_cache,
+                    global_invalid_codes,
+                    verbose=(idx == 0),
                 )
 
                 status = "✅" if ok else "⚠️"
@@ -461,7 +479,6 @@ def main():
             if idx < len(accounts) - 1:
                 time.sleep(random.uniform(8, 11))
     finally:
-        # 確保已處理的禮包碼進度一定會存檔
         save_redeem_cache(redeem_cache)
 
     header = f"🎮 **王國之歌自動簽到＆禮包碼結果**（簽到：`{active_ids}`，禮包碼：`{len(gift_codes)}` 組）\n"
