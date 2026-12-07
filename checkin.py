@@ -20,9 +20,11 @@ FALLBACK_ACTIVITY_IDS = [1113663, 1113434]
 AUTO_CODES_URL = "https://autopheroes.space/api/public/state"
 REDEEM_CACHE_FILE = "redeemed_codes.json"
 
+BATCH_SIZE = 9               # 每批跑幾個帳號（9 帳 × 2 簽到 = 18 次，壓在 20 次上限內）
+BATCH_COOLDOWN_MINUTES = 11  # 批次之間主動休息的分鐘數
 COOLDOWN_10017_MINUTES = 11  # 單帳操作頻繁 (10017) 等待分鐘數
-COOLDOWN_429_MINUTES = 11     # IP 限流 (429) 休眠分鐘數
-MAX_IP_COOLDOWNS = 6         # 單輪最多因 429 休眠幾次
+COOLDOWN_429_MINUTES = 11    # 遇到 IP 限流 (429) 自動休眠分鐘數
+MAX_IP_COOLDOWNS = 8         # 單輪最多因 429 自動休眠幾次
 MAX_RUN_SECONDS = 5 * 3600   # 最多跑 5 小時，避免撞到 GitHub 6 小時強殺導致快取沒存
 
 DISCORD_WEBHOOK = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
@@ -108,7 +110,7 @@ def sleep_with_heartbeat(total_minutes: int, step_minutes: int = 5):
         time.sleep(chunk * 60)
         remaining -= chunk
         if remaining > 0:
-            print(f"   ⏳ 冷卻中，還剩 {remaining} 分鐘...")
+            print(f"   ⏳ 休息中，還剩 {remaining} 分鐘...")
 
 
 def is_time_nearly_up(start_time: float, extra_seconds: int = 0) -> bool:
@@ -119,23 +121,52 @@ def request_with_retry(
     session: requests.Session,
     method: str,
     url: str,
-    max_retries: int = 3,
-    base_wait: int = 12,
+    max_retries: int = 2,
+    base_wait: int = 10,
+    allow_long_cooldown: bool = True,
+    ip_state: dict[str, int] | None = None,
+    start_time: float | None = None,
     **kwargs,
 ):
-    for attempt in range(1, max_retries + 1):
-        resp = session.request(method, url, timeout=15, **kwargs)
-        if resp.status_code != 429 or attempt == max_retries:
-            return resp
-        retry_after = resp.headers.get("Retry-After")
-        wait_sec = (
-            min(int(retry_after), 30)
-            if (retry_after and retry_after.isdigit())
-            else base_wait * attempt
+    """短重試後若仍遇 429，自動休眠 11 分鐘等官網 IP 解鎖再重試"""
+    did_long_cooldown = False
+
+    while True:
+        for attempt in range(1, max_retries + 1):
+            resp = session.request(method, url, timeout=15, **kwargs)
+            if resp.status_code != 429:
+                return resp
+            if attempt < max_retries:
+                retry_after = resp.headers.get("Retry-After")
+                wait_sec = (
+                    min(int(retry_after), 30)
+                    if (retry_after and retry_after.isdigit())
+                    else base_wait * attempt
+                )
+                print(
+                    f"⏳ 觸發頻率限制 (429)，等待 {wait_sec} 秒後重試 ({attempt}/{max_retries - 1})..."
+                )
+                time.sleep(wait_sec)
+
+        # 短重試後仍是 429，啟動長冷卻再試一次
+        can_cooldown = (
+            allow_long_cooldown
+            and not did_long_cooldown
+            and ip_state is not None
+            and start_time is not None
+            and ip_state["cooldowns"] < MAX_IP_COOLDOWNS
+            and not is_time_nearly_up(start_time, COOLDOWN_429_MINUTES * 60)
         )
-        print(f"⏳ 觸發頻率限制 (429)，等待 {wait_sec} 秒後重試 ({attempt}/{max_retries - 1})...")
-        time.sleep(wait_sec)
-    return resp
+        if not can_cooldown:
+            return resp
+
+        did_long_cooldown = True
+        ip_state["cooldowns"] += 1
+        print(
+            f"   😴 仍處於 IP 限流 (429)，自動休眠 {COOLDOWN_429_MINUTES} 分鐘等解鎖 "
+            f"({ip_state['cooldowns']}/{MAX_IP_COOLDOWNS})..."
+        )
+        sleep_with_heartbeat(COOLDOWN_429_MINUTES, step_minutes=5)
 
 
 def extract_token(resp: requests.Response, session: requests.Session) -> str:
@@ -251,7 +282,13 @@ def verify_sign_in_activities(
         )
         try:
             resp = request_with_retry(
-                session, "GET", url, max_retries=2, base_wait=8, headers=headers
+                session,
+                "GET",
+                url,
+                max_retries=2,
+                base_wait=8,
+                allow_long_cooldown=False,
+                headers=headers,
             )
             if resp.ok:
                 body = resp.json()
@@ -274,7 +311,13 @@ def verify_sign_in_activities(
     return FALLBACK_ACTIVITY_IDS
 
 
-def login_player(session: requests.Session, player_id: str, server_id: str) -> str:
+def login_player(
+    session: requests.Session,
+    player_id: str,
+    server_id: str,
+    ip_state: dict[str, int],
+    start_time: float,
+) -> str:
     login_url = "https://store.topheroes.com/api/v2/store/login/player"
     login_payload = {
         "site_id": SITE_ID,
@@ -283,7 +326,15 @@ def login_player(session: requests.Session, player_id: str, server_id: str) -> s
         "device": "pc",
     }
     login_resp = request_with_retry(
-        session, "POST", login_url, max_retries=3, base_wait=12, json=login_payload
+        session,
+        "POST",
+        login_url,
+        max_retries=2,
+        base_wait=12,
+        allow_long_cooldown=True,
+        ip_state=ip_state,
+        start_time=start_time,
+        json=login_payload,
     )
     login_resp.raise_for_status()
     token = extract_token(login_resp, session)
@@ -293,7 +344,11 @@ def login_player(session: requests.Session, player_id: str, server_id: str) -> s
 
 
 def checkin_activities(
-    session: requests.Session, token: str, activity_ids: list[int]
+    session: requests.Session,
+    token: str,
+    activity_ids: list[int],
+    ip_state: dict[str, int],
+    start_time: float,
 ) -> tuple[bool, str]:
     checkin_url = "https://store.topheroes.com/api/v2/store/sale/biz/sign-in/gift/receive"
     headers = {
@@ -311,7 +366,16 @@ def checkin_activities(
             "activity_id": act_id,
         }
         resp = request_with_retry(
-            session, "POST", checkin_url, max_retries=3, base_wait=10, headers=headers, json=payload
+            session,
+            "POST",
+            checkin_url,
+            max_retries=2,
+            base_wait=10,
+            allow_long_cooldown=True,
+            ip_state=ip_state,
+            start_time=start_time,
+            headers=headers,
+            json=payload,
         )
         try:
             data = resp.json()
@@ -366,7 +430,6 @@ def redeem_gift_codes(
     }
 
     parts = []
-    consecutive_429 = 0
     max_10017_retries = 2
 
     for i, code in enumerate(pending):
@@ -380,7 +443,6 @@ def redeem_gift_codes(
         }
         result_text = None
         cd_10017_count = 0
-        ip_429_retries_for_code = 0
 
         while True:
             try:
@@ -390,32 +452,16 @@ def redeem_gift_codes(
                     redeem_url,
                     max_retries=2,
                     base_wait=10,
+                    allow_long_cooldown=True,
+                    ip_state=ip_state,
+                    start_time=start_time,
                     headers=headers,
                     json=payload,
                 )
                 if resp.status_code == 429:
-                    consecutive_429 += 1
-                    # 連續撞到 3 次 429 且尚有冷卻額度，休眠 3 分鐘後重試同一組碼
-                    if (
-                        consecutive_429 >= 3
-                        and ip_429_retries_for_code < 1
-                        and ip_state["cooldowns"] < MAX_IP_COOLDOWNS
-                        and not is_time_nearly_up(start_time, COOLDOWN_429_MINUTES * 60)
-                    ):
-                        ip_state["cooldowns"] += 1
-                        ip_429_retries_for_code += 1
-                        consecutive_429 = 0
-                        print(
-                            f"   😴 連續觸發 429，休眠 {COOLDOWN_429_MINUTES} 分鐘等 IP 解鎖 "
-                            f"({ip_state['cooldowns']}/{MAX_IP_COOLDOWNS})..."
-                        )
-                        sleep_with_heartbeat(COOLDOWN_429_MINUTES, step_minutes=1)
-                        continue
-
                     result_text = f"{code}:⏳限流(429)"
                     break
 
-                consecutive_429 = 0
                 data = resp.json()
                 code_val = data.get("code")
                 msg = str(data.get("message") or data.get("msg") or "")
@@ -500,11 +546,13 @@ def main():
             session = requests.Session()
             session.headers.update(BASE_HEADERS)
             try:
-                token = login_player(session, pid, sid)
+                token = login_player(session, pid, sid, ip_state, start_time)
                 if active_ids is None:
                     active_ids = verify_sign_in_activities(session, token, candidate_ids)
 
-                ok, detail = checkin_activities(session, token, active_ids)
+                ok, detail = checkin_activities(
+                    session, token, active_ids, ip_state, start_time
+                )
                 redeem_summary = redeem_gift_codes(
                     session,
                     token,
@@ -529,9 +577,17 @@ def main():
             results.append(line)
 
             if idx < len(accounts) - 1:
-                time.sleep(random.uniform(8, 11))
+                if (idx + 1) % BATCH_SIZE == 0 and not is_time_nearly_up(
+                    start_time, BATCH_COOLDOWN_MINUTES * 60
+                ):
+                    print(
+                        f"☕ 已完成 {idx + 1}/{len(accounts)} 個帳號，"
+                        f"主動休息 {BATCH_COOLDOWN_MINUTES} 分鐘避開官網 20 次請求上限..."
+                    )
+                    sleep_with_heartbeat(BATCH_COOLDOWN_MINUTES, step_minutes=5)
+                else:
+                    time.sleep(random.uniform(8, 11))
     finally:
-        # 確保已處理的進度一定會存進快取
         save_redeem_cache(redeem_cache)
 
     header = f"🎮 **王國之歌自動簽到＆禮包碼結果**（簽到：`{active_ids}`）\n"
