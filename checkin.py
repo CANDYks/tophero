@@ -200,6 +200,21 @@ def load_accounts() -> list[tuple[str, str]]:
     return accounts
 
 
+def slice_accounts(
+    accounts: list[tuple[str, str]], batch_idx: int, total_batches: int
+) -> list[tuple[str, str]]:
+    """將帳號平均分給對應的批次"""
+    if total_batches <= 1:
+        return accounts
+    n = len(accounts)
+    start = (n * (batch_idx - 1)) // total_batches
+    end = (n * batch_idx) // total_batches
+    return accounts[start:end]
+
+
+def fetch_gift_codes() -> tuple[list[str], set[str]]:
+    # ...底下原本的程式碼維持不變
+
 def fetch_gift_codes() -> tuple[list[str], set[str]]:
     """合併手動輸入與 autopheroes.space 最新 10 筆中的 active 禮包碼"""
     manual_codes = [
@@ -517,10 +532,19 @@ def redeem_gift_codes(
 
 def main():
     start_time = time.monotonic()
-    accounts = load_accounts()
-    if not accounts:
+    all_accounts = load_accounts()
+    if not all_accounts:
         print("❌ 找不到任何帳號設定，請檢查 Secrets 中的 ACCOUNTS 或 PLAYER_ID/SERVER_ID。")
         raise SystemExit(1)
+
+    batch_idx = int(os.environ.get("BATCH_INDEX", "1") or "1")
+    total_batches = int(os.environ.get("TOTAL_BATCHES", "1") or "1")
+    accounts = slice_accounts(all_accounts, batch_idx, total_batches)
+    if total_batches > 1:
+        print(f"📦 第 {batch_idx}/{total_batches} 批：本次負責 {len(accounts)}/{len(all_accounts)} 個帳號")
+    if not accounts:
+        print("ℹ️ 本批次無分配帳號，直接結束。")
+        return
 
     redeem_cache = load_redeem_cache()
     global_invalid_codes: set[str] = set()
