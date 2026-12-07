@@ -211,10 +211,6 @@ def slice_accounts(
     end = (n * batch_idx) // total_batches
     return accounts[start:end]
 
-
-def fetch_gift_codes() -> tuple[list[str], set[str]]:
-    # ...底下原本的程式碼維持不變
-
 def fetch_gift_codes() -> tuple[list[str], set[str]]:
     """合併手動輸入與 autopheroes.space 最新 10 筆中的 active 禮包碼"""
     manual_codes = [
