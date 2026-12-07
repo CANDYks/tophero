@@ -211,6 +211,20 @@ def slice_accounts(
     end = (n * batch_idx) // total_batches
     return accounts[start:end]
 
+
+def fetch_gift_codes() -> tuple[list[str], set[str]]:
+    """合併手動輸入與 autopheroes.space 最新 10 筆中的 active 禮包碼"""def slice_accounts(
+    accounts: list[tuple[str, str]], batch_idx: int, total_batches: int
+) -> list[tuple[str, str]]:
+    """將帳號平均分給對應的批次"""
+    if total_batches <= 1:
+        return accounts
+    n = len(accounts)
+    start = (n * (batch_idx - 1)) // total_batches
+    end = (n * batch_idx) // total_batches
+    return accounts[start:end]
+
+
 def fetch_gift_codes() -> tuple[list[str], set[str]]:
     """合併手動輸入與 autopheroes.space 最新 10 筆中的 active 禮包碼"""
     manual_codes = [
