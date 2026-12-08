@@ -16,7 +16,7 @@ except Exception:
 
 SITE_ID = 1028526
 PROJECT_ID = 1028637
-FALLBACK_ACTIVITY_IDS = [1113663, 1113434]
+FALLBACK_ACTIVITY_IDS = [1113434]
 AUTO_CODES_URL = "https://autopheroes.space/api/public/state"
 REDEEM_CACHE_FILE = "redeemed_codes.json"
 
@@ -244,7 +244,7 @@ def fetch_gift_codes() -> tuple[list[str], set[str]]:
 
 
 def fetch_candidate_activity_ids() -> list[int]:
-    """從官網首頁 HTML 撈出可能的簽到活動編號"""
+    """從官網首頁 HTML（含 __NUXT_DATA__ 扁平陣列）撈出可能的簽到活動編號"""
     try:
         resp = requests.get(
             "https://store.topheroes.com/tw",
@@ -259,16 +259,61 @@ def fetch_candidate_activity_ids() -> list[int]:
         resp.raise_for_status()
         text = resp.text.replace('\\"', '"')
 
-        raw_ids: list[str] = []
-        for m in re.finditer(r"(?:sign[-_]?in|signIn|簽到)", text, re.IGNORECASE):
-            snippet = text[max(0, m.start() - 250) : m.end() + 250]
-            raw_ids.extend(re.findall(r'"(?:activity_)?id"\s*:\s*"?(\d{5,9})"?', snippet))
+        raw_ids: list[int] = []
 
-        raw_ids.extend(re.findall(r'"activity_?[iI]d"\s*:\s*"?(\d{5,9})"?', text))
-        raw_ids.extend(re.findall(r"activity_id=(\d{5,9})", text))
+        # 方法一：解析 Nuxt 扁平陣列（__NUXT_DATA__），追蹤 activity_id 指標
+        nuxt_match = re.search(
+            r'<script[^>]*id="__NUXT_DATA__"[^>]*>(.*?)</script>',
+            resp.text,
+            re.DOTALL | re.IGNORECASE,
+        )
+        if nuxt_match:
+            try:
+                payload = json.loads(nuxt_match.group(1))
+                if isinstance(payload, list):
+                    for item in payload:
+                        if not isinstance(item, dict):
+                            continue
+                        for key in (
+                            "activity_id",
+                            "activityId",
+                            "sign_in_activity_id",
+                            "signInActivityId",
+                        ):
+                            if key not in item:
+                                continue
+                            val = item[key]
+                            if isinstance(val, int) and 0 <= val < len(payload):
+                                target = payload[val]
+                                if isinstance(target, int) and 100000 <= target <= 99999999:
+                                    raw_ids.append(target)
+                                elif (
+                                    isinstance(target, str)
+                                    and target.isdigit()
+                                    and 6 <= len(target) <= 8
+                                ):
+                                    raw_ids.append(int(target))
+                            elif isinstance(val, int) and 100000 <= val <= 99999999:
+                                raw_ids.append(val)
+            except Exception:
+                pass
+
+        # 方法二：比對首頁活動區塊特徵（如 ...jpg",1113434,"#ffffff"）
+        for x in re.findall(
+            r'\.(?:jpg|jpeg|png|webp)",\s*(\d{6,8})\s*,"#[0-9a-fA-F]{3,8}"', text
+        ):
+            raw_ids.append(int(x))
+
+        # 方法三：備用比對一般 JSON 鍵值格式
+        for x in re.findall(r'"activity_?[iI]d"\s*:\s*"?(\d{6,8})"?', text):
+            raw_ids.append(int(x))
+        for x in re.findall(r"activity_id=(\d{6,8})", text):
+            raw_ids.append(int(x))
 
         exclude = {SITE_ID, PROJECT_ID, 1002558}
-        return [int(x) for x in dict.fromkeys(raw_ids) if int(x) not in exclude][:12]
+        candidates = [x for x in dict.fromkeys(raw_ids) if x not in exclude][:12]
+        print(f"🔎 首頁掃描到候選活動編號：{candidates}")
+        return candidates
     except Exception as e:
         print(f"⚠️ 掃描官網首頁失敗：{e}")
         return []
@@ -396,6 +441,8 @@ def checkin_activities(
                 details.append(f"[{act_id}] ✅成功")
             elif code == 10003:
                 details.append(f"[{act_id}] ⏭️已簽到/略過")
+            elif code == 10000:
+                details.append(f"[{act_id}] ⏭️活動已結束/未開放")
             else:
                 all_ok = False
                 details.append(f"[{act_id}] ⚠️code={code}({msg})")
