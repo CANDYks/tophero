@@ -14,6 +14,10 @@ on:
 jobs:
   checkin:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        batch: [1, 2, 3]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -30,8 +34,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: redeemed_codes.json
-          key: redeemed-codes-v2-${{ github.run_id }}
+          key: redeemed-codes-v2-b${{ matrix.batch }}-${{ github.run_id }}
           restore-keys: |
+            redeemed-codes-v2-b${{ matrix.batch }}-
             redeemed-codes-v2-
 
       - name: Run check-in script
@@ -41,6 +46,8 @@ jobs:
           SERVER_ID: ${{ secrets.SERVER_ID }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           MANUAL_CODES: ${{ github.event.inputs.codes }}
+          BATCH_INDEX: ${{ matrix.batch }}
+          TOTAL_BATCHES: "3"
         run: python checkin.py
 
       - name: Save redeemed codes cache
@@ -48,4 +55,4 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: redeemed_codes.json
-          key: redeemed-codes-v2-${{ github.run_id }}
+          key: redeemed-codes-v2-b${{ matrix.batch }}-${{ github.run_id }}
