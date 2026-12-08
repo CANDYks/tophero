@@ -148,7 +148,6 @@ def request_with_retry(
                 )
                 time.sleep(wait_sec)
 
-        # 短重試後仍是 429，啟動長冷卻再試一次
         can_cooldown = (
             allow_long_cooldown
             and not did_long_cooldown
@@ -201,19 +200,6 @@ def load_accounts() -> list[tuple[str, str]]:
 
 
 def slice_accounts(
-    accounts: list[tuple[str, str]], batch_idx: int, total_batches: int
-) -> list[tuple[str, str]]:
-    """將帳號平均分給對應的批次"""
-    if total_batches <= 1:
-        return accounts
-    n = len(accounts)
-    start = (n * (batch_idx - 1)) // total_batches
-    end = (n * batch_idx) // total_batches
-    return accounts[start:end]
-
-
-def fetch_gift_codes() -> tuple[list[str], set[str]]:
-    """合併手動輸入與 autopheroes.space 最新 10 筆中的 active 禮包碼"""def slice_accounts(
     accounts: list[tuple[str, str]], batch_idx: int, total_batches: int
 ) -> list[tuple[str, str]]:
     """將帳號平均分給對應的批次"""
@@ -624,7 +610,7 @@ def main():
     finally:
         save_redeem_cache(redeem_cache)
 
-    header = f"🎮 **王國之歌自動簽到＆禮包碼結果**（簽到：`{active_ids}`）\n"
+    header = f"🎮 **王國之歌自動簽到＆禮包碼結果**（第 {batch_idx}/{total_batches} 批，簽到：`{active_ids}`）\n"
     notify_discord(header + "\n".join(results))
 
     if has_error:
