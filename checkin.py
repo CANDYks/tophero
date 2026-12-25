@@ -6,6 +6,8 @@ import re
 import sys
 import time
 import urllib.parse
+from datetime import date, timedelta
+
 import requests
 
 # 開啟即時輸出，讓 GitHub Actions 立刻顯示進度
@@ -16,11 +18,12 @@ except Exception:
 
 SITE_ID = 1028526
 PROJECT_ID = 1028637
-FALLBACK_ACTIVITY_IDS = [1113434]
+FALLBACK_ACTIVITY_IDS = [1113434, 1113743]
+TYPE2_ACTIVITY_IDS = {1113743}  # 需要帶 day_no 的 7 天/限時活動簽到
 AUTO_CODES_URL = "https://autopheroes.space/api/public/state"
 REDEEM_CACHE_FILE = "redeemed_codes.json"
 
-BATCH_SIZE = 9               # 每批跑幾個帳號（9 帳 × 2 簽到 = 18 次，壓在 20 次上限內）
+BATCH_SIZE = 6               # 每批跑幾個帳號（含 type2 查清單，壓在 20 次請求上限內）
 BATCH_COOLDOWN_MINUTES = 11  # 批次之間主動休息的分鐘數
 COOLDOWN_10017_MINUTES = 11  # 單帳操作頻繁 (10017) 等待分鐘數
 COOLDOWN_429_MINUTES = 11    # 遇到 IP 限流 (429) 自動休眠分鐘數
@@ -311,7 +314,7 @@ def fetch_candidate_activity_ids() -> list[int]:
             raw_ids.append(int(x))
 
         exclude = {SITE_ID, PROJECT_ID, 1002558}
-        candidates = [x for x in dict.fromkeys(raw_ids) if x not in exclude][:12]
+        candidates = [x for x in dict.fromkeys(raw_ids) if x not in exclude]
         print(f"🔎 首頁掃描到候選活動編號：{candidates}")
         return candidates
     except Exception as e:
@@ -322,8 +325,7 @@ def fetch_candidate_activity_ids() -> list[int]:
 def verify_sign_in_activities(
     session: requests.Session, token: str, candidates: list[int]
 ) -> list[int]:
-    if not candidates:
-        return FALLBACK_ACTIVITY_IDS
+    all_candidates = list(dict.fromkeys([*FALLBACK_ACTIVITY_IDS, *candidates]))
 
     headers = {
         "authorization": f"Bearer {token}",
@@ -331,7 +333,7 @@ def verify_sign_in_activities(
     }
     valid_ids = []
 
-    for cid in candidates:
+    for cid in all_candidates:
         url = (
             "https://store.topheroes.com/api/v2/store/sale/biz/sign-in-list"
             f"?page_size=10&site_id={SITE_ID}&page_no=1&activity_id={cid}"
@@ -346,7 +348,9 @@ def verify_sign_in_activities(
                 allow_long_cooldown=False,
                 headers=headers,
             )
-            if resp.ok:
+            if resp.status_code == 429:
+                print(f"⚠️ 驗證活動 [{cid}] 時遇到 429 限流，先略過驗證")
+            elif resp.ok:
                 body = resp.json()
                 if body.get("code") == 1:
                     data = body.get("data")
@@ -356,15 +360,13 @@ def verify_sign_in_activities(
                     )
                     if has_items:
                         valid_ids.append(cid)
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"⚠️ 驗證活動 [{cid}] 發生錯誤：{e}")
         time.sleep(0.8)
 
-    if valid_ids:
-        print(f"✅ 自動確認當期有效簽到活動：{valid_ids}")
-        return valid_ids
-
-    return FALLBACK_ACTIVITY_IDS
+    merged = list(dict.fromkeys([*FALLBACK_ACTIVITY_IDS, *valid_ids]))
+    print(f"✅ 本次執行的簽到活動：{merged}")
+    return merged
 
 
 def login_player(
@@ -399,27 +401,63 @@ def login_player(
     return token
 
 
-def checkin_activities(
+def checkin_type2_activity(
     session: requests.Session,
-    token: str,
-    activity_ids: list[int],
+    headers: dict[str, str],
+    act_id: int,
     ip_state: dict[str, int],
     start_time: float,
 ) -> tuple[bool, str]:
-    checkin_url = "https://store.topheroes.com/api/v2/store/sale/biz/sign-in/gift/receive"
-    headers = {
-        "authorization": f"Bearer {token}",
-        "cookie": f"lang=tw; site-token=Bearer%20{token}",
-    }
+    """處理需要指定 day_no 的活動簽到（sign_in_type=2）"""
+    list_url = (
+        "https://store.topheroes.com/api/v2/store/sale/biz/sign-in-list"
+        f"?page_size=365&site_id={SITE_ID}&page_no=1&activity_id={act_id}"
+    )
+    list_resp = request_with_retry(
+        session,
+        "GET",
+        list_url,
+        max_retries=2,
+        base_wait=10,
+        allow_long_cooldown=True,
+        ip_state=ip_state,
+        start_time=start_time,
+        headers=headers,
+    )
+    try:
+        list_data = list_resp.json()
+    except Exception:
+        return False, f"[{act_id}] ❌讀取清單 HTTP {list_resp.status_code}"
 
-    details = []
+    if list_data.get("code") != 1:
+        code = list_data.get("code")
+        msg = list_data.get("message") or ""
+        if code == 10000:
+            return True, f"[{act_id}] ⏭️活動已結束/未開放"
+        return False, f"[{act_id}] ⚠️清單 code={code}({msg})"
+
+    sign_in_list = (list_data.get("data") or {}).get("sign_in_list") or []
+    available_days = [
+        item["day_no"]
+        for item in sign_in_list
+        if item.get("is_available_sign_in") is True and not item.get("is_sign_in")
+    ]
+
+    if not available_days:
+        return True, f"[{act_id}] ⏭️已簽到/無可領天數"
+
+    checkin_url = "https://store.topheroes.com/api/v2/store/sale/biz/sign-in/gift/receive"
+    sub_results = []
     all_ok = True
 
-    for i, act_id in enumerate(activity_ids):
+    for day_no in available_days:
+        appending_date = (date(1970, 1, 1) + timedelta(days=int(day_no))).isoformat()
         payload = {
-            "sign_in_type": 1,
+            "sign_in_type": 2,
             "site_id": SITE_ID,
             "activity_id": act_id,
+            "appending_date": appending_date,
+            "day_no": int(day_no),
         }
         resp = request_with_retry(
             session,
@@ -438,17 +476,79 @@ def checkin_activities(
             code = data.get("code")
             msg = data.get("message") or data.get("data") or ""
             if code == 1:
-                details.append(f"[{act_id}] ✅成功")
+                sub_results.append(f"Day{day_no}✅成功")
             elif code == 10003:
-                details.append(f"[{act_id}] ⏭️已簽到/略過")
+                sub_results.append(f"Day{day_no}⏭️已簽到")
             elif code == 10000:
-                details.append(f"[{act_id}] ⏭️活動已結束/未開放")
+                sub_results.append(f"Day{day_no}⏭️活動已結束")
             else:
                 all_ok = False
-                details.append(f"[{act_id}] ⚠️code={code}({msg})")
+                sub_results.append(f"Day{day_no}⚠️code={code}({msg})")
         except Exception:
             all_ok = False
-            details.append(f"[{act_id}] ❌HTTP {resp.status_code}")
+            sub_results.append(f"Day{day_no}❌HTTP {resp.status_code}")
+
+    return all_ok, f"[{act_id}] " + ", ".join(sub_results)
+
+
+def checkin_activities(
+    session: requests.Session,
+    token: str,
+    activity_ids: list[int],
+    ip_state: dict[str, int],
+    start_time: float,
+) -> tuple[bool, str]:
+    checkin_url = "https://store.topheroes.com/api/v2/store/sale/biz/sign-in/gift/receive"
+    headers = {
+        "authorization": f"Bearer {token}",
+        "cookie": f"lang=tw; site-token=Bearer%20{token}",
+    }
+
+    details = []
+    all_ok = True
+
+    for i, act_id in enumerate(activity_ids):
+        if act_id in TYPE2_ACTIVITY_IDS:
+            ok_t2, msg_t2 = checkin_type2_activity(
+                session, headers, act_id, ip_state, start_time
+            )
+            if not ok_t2:
+                all_ok = False
+            details.append(msg_t2)
+        else:
+            payload = {
+                "sign_in_type": 1,
+                "site_id": SITE_ID,
+                "activity_id": act_id,
+            }
+            resp = request_with_retry(
+                session,
+                "POST",
+                checkin_url,
+                max_retries=2,
+                base_wait=10,
+                allow_long_cooldown=True,
+                ip_state=ip_state,
+                start_time=start_time,
+                headers=headers,
+                json=payload,
+            )
+            try:
+                data = resp.json()
+                code = data.get("code")
+                msg = data.get("message") or data.get("data") or ""
+                if code == 1:
+                    details.append(f"[{act_id}] ✅成功")
+                elif code == 10003:
+                    details.append(f"[{act_id}] ⏭️已簽到/略過")
+                elif code == 10000:
+                    details.append(f"[{act_id}] ⏭️活動已結束/未開放")
+                else:
+                    all_ok = False
+                    details.append(f"[{act_id}] ⚠️code={code}({msg})")
+            except Exception:
+                all_ok = False
+                details.append(f"[{act_id}] ❌HTTP {resp.status_code}")
 
         if i < len(activity_ids) - 1:
             time.sleep(1.5)
