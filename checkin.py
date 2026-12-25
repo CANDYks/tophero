@@ -19,11 +19,11 @@ except Exception:
 SITE_ID = 1028526
 PROJECT_ID = 1028637
 FALLBACK_ACTIVITY_IDS = [1113434, 1113743]
-TYPE2_ACTIVITY_IDS = {1113743}  # 需要帶 day_no 的 7 天/限時活動簽到
+TYPE2_ACTIVITY_IDS = {1113743}  # 7 天/限時活動簽到（支援正常簽到與補簽）
 AUTO_CODES_URL = "https://autopheroes.space/api/public/state"
 REDEEM_CACHE_FILE = "redeemed_codes.json"
 
-BATCH_SIZE = 6               # 每批跑幾個帳號（含 type2 查清單，壓在 20 次請求上限內）
+BATCH_SIZE = 6               # 每批跑幾個帳號（含查清單與補簽，壓在 20 次請求上限內）
 BATCH_COOLDOWN_MINUTES = 11  # 批次之間主動休息的分鐘數
 COOLDOWN_10017_MINUTES = 11  # 單帳操作頻繁 (10017) 等待分鐘數
 COOLDOWN_429_MINUTES = 11    # 遇到 IP 限流 (429) 自動休眠分鐘數
@@ -408,7 +408,7 @@ def checkin_type2_activity(
     ip_state: dict[str, int],
     start_time: float,
 ) -> tuple[bool, str]:
-    """處理需要指定 day_no 的活動簽到（sign_in_type=2）"""
+    """處理 7 天/限時活動簽到（自動區分正常簽到 type=1 與補簽 type=2）"""
     list_url = (
         "https://store.topheroes.com/api/v2/store/sale/biz/sign-in-list"
         f"?page_size=365&site_id={SITE_ID}&page_no=1&activity_id={act_id}"
@@ -436,29 +436,49 @@ def checkin_type2_activity(
             return True, f"[{act_id}] ⏭️活動已結束/未開放"
         return False, f"[{act_id}] ⚠️清單 code={code}({msg})"
 
-    sign_in_list = (list_data.get("data") or {}).get("sign_in_list") or []
-    available_days = [
-        item["day_no"]
-        for item in sign_in_list
-        if item.get("is_available_sign_in") is True and not item.get("is_sign_in")
-    ]
+    data_obj = list_data.get("data") or {}
+    sign_in_list = data_obj.get("sign_in_list") or []
+    remain_appending = int(data_obj.get("remain_appending_days") or 0)
 
-    if not available_days:
+    # 收集「正常可簽」與「可補簽」的格子
+    tasks: list[tuple[int, bool]] = []  # (day_no, is_makeup)
+    for item in sign_in_list:
+        if item.get("is_sign_in"):
+            continue
+        day_no = int(item["day_no"])
+        if item.get("is_available_sign_in") is True:
+            tasks.append((day_no, False))
+        elif item.get("is_appending") is True and remain_appending > 0:
+            tasks.append((day_no, True))
+            remain_appending -= 1
+
+    if not tasks:
         return True, f"[{act_id}] ⏭️已簽到/無可領天數"
 
     checkin_url = "https://store.topheroes.com/api/v2/store/sale/biz/sign-in/gift/receive"
     sub_results = []
     all_ok = True
 
-    for day_no in available_days:
-        appending_date = (date(1970, 1, 1) + timedelta(days=int(day_no))).isoformat()
-        payload = {
-            "sign_in_type": 2,
-            "site_id": SITE_ID,
-            "activity_id": act_id,
-            "appending_date": appending_date,
-            "day_no": int(day_no),
-        }
+    for i, (day_no, is_makeup) in enumerate(tasks):
+        if is_makeup:
+            appending_date = (date(1970, 1, 1) + timedelta(days=day_no)).isoformat()
+            payload = {
+                "sign_in_type": 2,
+                "site_id": SITE_ID,
+                "activity_id": act_id,
+                "appending_date": appending_date,
+                "day_no": day_no,
+            }
+            label = f"Day{day_no}(補)"
+        else:
+            payload = {
+                "sign_in_type": 1,
+                "site_id": SITE_ID,
+                "activity_id": act_id,
+                "day_no": day_no,
+            }
+            label = f"Day{day_no}"
+
         resp = request_with_retry(
             session,
             "POST",
@@ -476,17 +496,20 @@ def checkin_type2_activity(
             code = data.get("code")
             msg = data.get("message") or data.get("data") or ""
             if code == 1:
-                sub_results.append(f"Day{day_no}✅成功")
+                sub_results.append(f"{label}✅成功")
             elif code == 10003:
-                sub_results.append(f"Day{day_no}⏭️已簽到")
+                sub_results.append(f"{label}⏭️已簽到")
             elif code == 10000:
-                sub_results.append(f"Day{day_no}⏭️活動已結束")
+                sub_results.append(f"{label}⏭️活動已結束")
             else:
                 all_ok = False
-                sub_results.append(f"Day{day_no}⚠️code={code}({msg})")
+                sub_results.append(f"{label}⚠️code={code}({msg})")
         except Exception:
             all_ok = False
-            sub_results.append(f"Day{day_no}❌HTTP {resp.status_code}")
+            sub_results.append(f"{label}❌HTTP {resp.status_code}")
+
+        if i < len(tasks) - 1:
+            time.sleep(1.5)
 
     return all_ok, f"[{act_id}] " + ", ".join(sub_results)
 
