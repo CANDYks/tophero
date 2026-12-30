@@ -23,10 +23,10 @@ TYPE2_ACTIVITY_IDS = {1113743}  # 7 天/限時活動簽到（支援正常簽到�
 AUTO_CODES_URL = "https://autopheroes.space/api/public/state"
 REDEEM_CACHE_FILE = "redeemed_codes.json"
 
-BATCH_SIZE = 6               # 每批跑幾個帳號（含查清單與補簽，壓在 20 次請求上限內）
-BATCH_COOLDOWN_MINUTES = 11  # 批次之間主動休息的分鐘數
+BATCH_SIZE = 4              # 每批跑幾個帳號（含查清單與補簽，壓在 20 次請求上限內）
+BATCH_COOLDOWN_MINUTES = 12  # 批次之間主動休息的分鐘數
 COOLDOWN_10017_MINUTES = 11  # 單帳操作頻繁 (10017) 等待分鐘數
-COOLDOWN_429_MINUTES = 11    # 遇到 IP 限流 (429) 自動休眠分鐘數
+COOLDOWN_429_MINUTES = 16    # 遇到 IP 限流 (429) 自動休眠分鐘數
 MAX_IP_COOLDOWNS = 8         # 單輪最多因 429 自動休眠幾次
 MAX_RUN_SECONDS = 5 * 3600   # 最多跑 5 小時，避免撞到 GitHub 6 小時強殺導致快取沒存
 
