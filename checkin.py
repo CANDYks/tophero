@@ -349,15 +349,18 @@ def verify_sign_in_activities(
                 headers=headers,
             )
             if resp.status_code == 429:
-                print(f"⚠️ 驗證活動 [{cid}] 時遇到 429 限流，先略過驗證")
+                print(f"⚠️ 驗證活動 [{cid}] 時遇到 429 限流，停止額外活動驗證")
+                break
             elif resp.ok:
                 body = resp.json()
                 if body.get("code") == 1:
                     data = body.get("data")
-                    has_items = (isinstance(data, list) and len(data) > 0) or (
-                        isinstance(data, dict)
-                        and any(isinstance(v, list) and len(v) > 0 for v in data.values())
-                    )
+                    rows = data.get("sign_in_list") if isinstance(data, dict) else None
+                    has_items = (isinstance(data, dict) and str(data.get("activity_id")) == str(cid)
+                        and isinstance(rows, list) and bool(rows)
+                        and all(isinstance(x, dict) and type(x.get("day_no")) is int
+                                and type(x.get("is_sign_in")) is bool
+                                and type(x.get("is_available_sign_in")) is bool for x in rows))
                     if has_items:
                         valid_ids.append(cid)
         except Exception as e:
@@ -407,6 +410,7 @@ def checkin_type2_activity(
     act_id: int,
     ip_state: dict[str, int],
     start_time: float,
+    allow_makeup: bool = True,
 ) -> tuple[bool, str]:
     """處理 7 天/限時活動簽到（自動區分正常簽到 type=1 與補簽 type=2）"""
     list_url = (
@@ -443,16 +447,18 @@ def checkin_type2_activity(
     # 收集「正常可簽」與「可補簽」的格子
     tasks: list[tuple[int, bool]] = []  # (day_no, is_makeup)
     for item in sign_in_list:
-        if item.get("is_sign_in"):
+        if item.get("is_sign_in") or item.get("is_expired"):
             continue
         day_no = int(item["day_no"])
         if item.get("is_available_sign_in") is True:
             tasks.append((day_no, False))
-        elif item.get("is_appending") is True and remain_appending > 0:
+        elif allow_makeup and item.get("is_appending") is True and remain_appending > 0:
             tasks.append((day_no, True))
             remain_appending -= 1
 
     if not tasks:
+        if not allow_makeup and any(isinstance(x, dict) and x.get("is_appending") is True for x in sign_in_list):
+            return True, f"[{act_id}] ⚠️新活動補簽格式待確認"
         return True, f"[{act_id}] ⏭️已簽到/無可領天數"
 
     checkin_url = "https://store.topheroes.com/api/v2/store/sale/biz/sign-in/gift/receive"
@@ -531,9 +537,10 @@ def checkin_activities(
     all_ok = True
 
     for i, act_id in enumerate(activity_ids):
-        if act_id in TYPE2_ACTIVITY_IDS:
+        if act_id in TYPE2_ACTIVITY_IDS or act_id not in FALLBACK_ACTIVITY_IDS:
             ok_t2, msg_t2 = checkin_type2_activity(
-                session, headers, act_id, ip_state, start_time
+                session, headers, act_id, ip_state, start_time,
+                allow_makeup=act_id in TYPE2_ACTIVITY_IDS
             )
             if not ok_t2:
                 all_ok = False
@@ -716,10 +723,26 @@ def main():
     global_invalid_codes: set[str] = set()
     ip_state = {"cooldowns": 0}
 
-    gift_codes, manual_codes = fetch_gift_codes()
+    discovery = {}
+    try:
+        with open("discovery.json", encoding="utf-8") as f:
+            discovery = json.load(f)
+        if not isinstance(discovery, dict):
+            discovery = {}
+    except (OSError, ValueError):
+        pass
+    if isinstance(discovery.get("gift_codes"), list) and discovery["gift_codes"]:
+        manual_codes = set(c.strip() for c in re.split(r"[\s,，]+", MANUAL_CODES_RAW) if c.strip())
+        gift_codes = list(dict.fromkeys([*sorted(manual_codes), *[c for c in discovery["gift_codes"] if isinstance(c, str)]]))
+    else:
+        gift_codes, manual_codes = fetch_gift_codes()
     print(f"🚀 開始執行，共 {len(accounts)} 個帳號，本次檢查 {len(gift_codes)} 組禮包碼")
 
-    candidate_ids = fetch_candidate_activity_ids()
+    raw_candidates = discovery.get("candidate_ids")
+    candidate_ids = ([x for x in raw_candidates if type(x) is int and 100000 <= x <= 99999999]
+                     if isinstance(raw_candidates, list) and raw_candidates else fetch_candidate_activity_ids())
+    discovery_status = "瀏覽器掃描完成（不保證完整）" if discovery.get("browser_ok") else "瀏覽器偵測失敗或未執行，使用 HTML 備援"
+    print(discovery_status)
     active_ids: list[int] | None = None
 
     results = []
@@ -737,8 +760,7 @@ def main():
             session.headers.update(BASE_HEADERS)
             try:
                 token = login_player(session, pid, sid, ip_state, start_time)
-                if active_ids is None:
-                    active_ids = verify_sign_in_activities(session, token, candidate_ids)
+                active_ids = verify_sign_in_activities(session, token, candidate_ids)
 
                 ok, detail = checkin_activities(
                     session, token, active_ids, ip_state, start_time
@@ -781,7 +803,7 @@ def main():
         save_redeem_cache(redeem_cache)
 
     header = f"🎮 **王國之歌自動簽到＆禮包碼結果**（第 {batch_idx}/{total_batches} 批，簽到：`{active_ids}`）\n"
-    notify_discord(header + "\n".join(results))
+    notify_discord(header + discovery_status + "\n" + "\n".join(results))
 
     if has_error:
         raise SystemExit(1)
