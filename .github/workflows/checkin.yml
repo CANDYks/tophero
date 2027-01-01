@@ -1,5 +1,4 @@
 name: Daily Check-in
-
 on:
   schedule:
     - cron: "7 9 * * *"
@@ -10,58 +9,44 @@ on:
         description: "手動補領禮包碼（多組用逗號隔開）"
         required: false
         default: ""
-
 jobs:
   discovery:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-
       - run: pip install requests playwright
-
       - run: python -m playwright install --with-deps chromium
-
       - run: python discovery.py
-
       - uses: actions/upload-artifact@v4
         with:
           name: discovery
           path: discovery.json
           retention-days: 1
-
   checkin:
     needs: discovery
     if: ${{ always() && !cancelled() }}
     runs-on: ubuntu-latest
-
     strategy:
       fail-fast: false
       max-parallel: 2
       matrix:
         batch: [1, 2, 3, 4]
-
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-
       - run: pip install requests
-
       - uses: actions/download-artifact@v4
         if: ${{ needs.discovery.result == 'success' }}
         continue-on-error: true
         with:
           name: discovery
           path: .
-
       - name: Restore redeemed codes cache
         uses: actions/cache/restore@v4
         with:
@@ -70,7 +55,6 @@ jobs:
           restore-keys: |
             redeemed-codes-v2-b${{ matrix.batch }}-
             redeemed-codes-v2-
-
       - name: Run check-in script
         env:
           ACCOUNTS: ${{ secrets.ACCOUNTS }}
@@ -81,10 +65,34 @@ jobs:
           BATCH_INDEX: ${{ matrix.batch }}
           TOTAL_BATCHES: "4"
         run: python checkin.py
-
       - name: Save redeemed codes cache
         if: always()
         uses: actions/cache/save@v4
         with:
           path: redeemed_codes.json
           key: redeemed-codes-v2-b${{ matrix.batch }}-${{ github.run_id }}
+      - name: Upload batch report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: batch-report-${{ matrix.batch }}
+          path: batch-report-${{ matrix.batch }}.json
+          retention-days: 1
+  summary:
+    needs: [discovery, checkin]
+    if: ${{ always() && !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install requests
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: batch-report-*
+          path: reports
+      - run: python report.py
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
