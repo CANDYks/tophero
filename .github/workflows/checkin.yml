@@ -42,7 +42,7 @@ jobs:
 
     strategy:
       fail-fast: false
-      max-parallel: 1
+      max-parallel: 2
       matrix:
         batch: [1, 2, 3, 4]
 
