@@ -1,72 +1,43 @@
-name: Daily Check-in
-on:
-  schedule:
-    - cron: "7 9 * * *"
-    - cron: "23 2 * * *"
-  workflow_dispatch:
-    inputs:
-      codes:
-        description: "手動補領禮包碼（多組用逗號隔開）"
-        required: false
-        default: ""
-jobs:
-  discovery:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-      - run: pip install requests playwright
-      - run: python -m playwright install --with-deps chromium
-      - run: python discovery.py
-      - uses: actions/upload-artifact@v4
-        with:
-          name: discovery
-          path: discovery.json
-          retention-days: 1
-  checkin:
-    needs: discovery
-    if: ${{ always() && !cancelled() }}
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        batch: [1, 2, 3]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-      - run: pip install requests
-      - uses: actions/download-artifact@v4
-        if: ${{ needs.discovery.result == 'success' }}
-        continue-on-error: true
-        with:
-          name: discovery
-          path: .
-      - name: Restore redeemed codes cache
-        uses: actions/cache/restore@v4
-        with:
-          path: redeemed_codes.json
-          key: redeemed-codes-v2-b${{ matrix.batch }}-${{ github.run_id }}
-          restore-keys: |
-            redeemed-codes-v2-b${{ matrix.batch }}-
-            redeemed-codes-v2-
-      - name: Run check-in script
-        env:
-          ACCOUNTS: ${{ secrets.ACCOUNTS }}
-          PLAYER_ID: ${{ secrets.PLAYER_ID }}
-          SERVER_ID: ${{ secrets.SERVER_ID }}
-          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
-          MANUAL_CODES: ${{ github.event.inputs.codes }}
-          BATCH_INDEX: ${{ matrix.batch }}
-          TOTAL_BATCHES: "3"
-        run: python checkin.py
-      - name: Save redeemed codes cache
-        if: always()
-        uses: actions/cache/save@v4
-        with:
-          path: redeemed_codes.json
-          key: redeemed-codes-v2-b${{ matrix.batch }}-${{ github.run_id }}
+import hashlib
+import json
+import os
+import random
+import re
+import sys
+import time
+import urllib.parse
+from datetime import date, timedelta
+
+import requests
+
+# 開啟即時輸出，讓 GitHub Actions 立刻顯示進度
+try:
+    sys.stdout.reconfigure(line_buffering=True)
+except Exception:
+    pass
+
+SITE_ID = 1028526
+PROJECT_ID = 1028637
+FALLBACK_ACTIVITY_IDS = [1113434]
+# 使用者已確認此活動結束；僅排除此已知活動。
+ENDED_ACTIVITY_IDS = {1113743}
+TYPE2_ACTIVITY_IDS = {1113743}  # 7 天/限時活動簽到（支援正常簽到與補簽）
+AUTO_CODES_URL = "https://autopheroes.space/api/public/state"
+REDEEM_CACHE_FILE = "redeemed_codes.json"
+
+BATCH_SIZE = 4              # 每批跑幾個帳號（含查清單與補簽，壓在 20 次請求上限內）
+BATCH_COOLDOWN_MINUTES = 12  # 批次之間主動休息的分鐘數
+COOLDOWN_10017_MINUTES = 11  # 單帳操作頻繁 (10017) 等待分鐘數
+COOLDOWN_429_MINUTES = 16    # 遇到 IP 限流 (429) 自動休眠分鐘數
+MAX_IP_COOLDOWNS = 8         # 單輪最多因 429 自動休眠幾次
+MAX_RUN_SECONDS = 5 * 3600   # 最多跑 5 小時，避免撞到 GitHub 6 小時強殺導致快取沒存
+
+DISCORD_WEBHOOK = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
+MANUAL_CODES_RAW = os.environ.get("MANUAL_CODES", "").strip()
+
+BASE_HEADERS = {
+    "accept": "application/json, text/plain, */*",
+    "accept-language": "zh-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7",
+    "content-type": "application/json",
+    "origin": "https://store.topheroes.com",
+    "referer": "https://store.topheroes.com/tw",
