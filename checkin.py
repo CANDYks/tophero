@@ -18,7 +18,9 @@ except Exception:
 
 SITE_ID = 1028526
 PROJECT_ID = 1028637
-FALLBACK_ACTIVITY_IDS = [1113434, 1113743]
+FALLBACK_ACTIVITY_IDS = [1113434]
+# 使用者已確認此活動結束；僅排除此已知活動。
+ENDED_ACTIVITY_IDS = {1113743}
 TYPE2_ACTIVITY_IDS = {1113743}  # 7 天/限時活動簽到（支援正常簽到與補簽）
 AUTO_CODES_URL = "https://autopheroes.space/api/public/state"
 REDEEM_CACHE_FILE = "redeemed_codes.json"
@@ -325,7 +327,8 @@ def fetch_candidate_activity_ids() -> list[int]:
 def verify_sign_in_activities(
     session: requests.Session, token: str, candidates: list[int]
 ) -> list[int]:
-    all_candidates = list(dict.fromkeys([*FALLBACK_ACTIVITY_IDS, *candidates]))
+    all_candidates = [cid for cid in dict.fromkeys(candidates)
+                      if cid not in ENDED_ACTIVITY_IDS and cid not in FALLBACK_ACTIVITY_IDS]
 
     headers = {
         "authorization": f"Bearer {token}",
@@ -353,7 +356,9 @@ def verify_sign_in_activities(
                 break
             elif resp.ok:
                 body = resp.json()
-                if body.get("code") == 1:
+                if body.get("code") == 10000:
+                    print(f"⏭️ 活動 [{cid}] 已結束/未開放，本帳號本次略過")
+                elif body.get("code") == 1:
                     data = body.get("data")
                     rows = data.get("sign_in_list") if isinstance(data, dict) else None
                     has_items = (isinstance(data, dict) and str(data.get("activity_id")) == str(cid)
