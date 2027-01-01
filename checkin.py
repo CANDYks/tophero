@@ -747,12 +747,18 @@ def main():
     active_ids: list[int] | None = None
 
     results = []
+    stats = dict(completed=0, failed=0, deferred=0, pending=0, signed=0, already=0, makeup=0, redeemed=0)
+    issues = []
+    seen_activities = set()
     has_error = False
 
     try:
         for idx, (pid, sid) in enumerate(accounts):
             if is_time_nearly_up(start_time):
                 print("⏱️ 已達 5 小時安全存檔時限，先保存進度，其餘帳號留待下次自動接續。")
+                stats["pending"] += len(accounts)-idx
+                issues.extend(mask_uid(p) + " 未處理" for p, _ in accounts[idx:])
+                has_error = True
                 break
 
             masked = mask_uid(pid)
@@ -763,6 +769,7 @@ def main():
                 token = login_player(session, pid, sid, ip_state, start_time)
                 active_ids = verify_sign_in_activities(session, token, candidate_ids)
 
+                seen_activities.update(active_ids)
                 ok, detail = checkin_activities(
                     session, token, active_ids, ip_state, start_time
                 )
@@ -778,12 +785,23 @@ def main():
                     start_time,
                 )
 
+                stats["makeup"] += detail.count("(補)✅成功")
+                stats["signed"] += detail.count("✅成功") - detail.count("(補)✅成功")
+                stats["already"] += detail.count("⏭️已簽到")
+                stats["redeemed"] += redeem_summary.count(":✅成功")
+                ok = ok and not any(x in redeem_summary for x in ("❌", "⏳"))
+                stats["completed" if ok else "failed"] += 1
+                if not ok: issues.append(masked + " 簽到或兌換異常")
                 status = "✅" if ok else "⚠️"
                 if not ok:
                     has_error = True
                 line = f"{status} 帳號 `{masked}`：{detail}{redeem_summary}"
             except RateLimitDeferred as e:
                 has_error = True
+                stats["deferred"] += 1
+                stats["pending"] += len(accounts)-idx-1
+                issues.append(masked + " 限流延期")
+                issues.extend(mask_uid(p) + " 未處理" for p, _ in accounts[idx+1:])
                 line = f"⏳ 帳號 `{masked}` 限流延期：{e}"
                 print(line)
                 results.append(line)
@@ -792,6 +810,8 @@ def main():
                 break
             except Exception as e:
                 has_error = True
+                stats["failed"] += 1
+                issues.append(masked + " 執行錯誤")
                 line = f"❌ 帳號 `{masked}` 執行錯誤：{e}"
 
             print(line)
@@ -811,8 +831,13 @@ def main():
     finally:
         save_redeem_cache(redeem_cache)
 
-    header = f"🎮 **王國之歌自動簽到＆禮包碼結果**（第 {batch_idx}/{total_batches} 批，簽到：`{active_ids}`）\n"
-    notify_discord(header + discovery_status + "\n" + "\n".join(results))
+    from report import send
+    report = dict(stats, batch=batch_idx, expected=len(accounts), issues=issues,
+                  activities=sorted(seen_activities), codes=len(gift_codes),
+                  seconds=int(time.monotonic()-start_time), cooldowns=ip_state["cooldowns"])
+    with open(f"batch-report-{batch_idx}.json", "w", encoding="utf-8") as f:
+        json.dump(report, f, ensure_ascii=False)
+    send([report])
 
     if has_error:
         raise SystemExit(1)
