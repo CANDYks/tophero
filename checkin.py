@@ -18,8 +18,9 @@ except Exception:
 
 SITE_ID = 1028526
 PROJECT_ID = 1028637
-FALLBACK_ACTIVITY_IDS = [1113434, 1113743]
-TYPE2_ACTIVITY_IDS = {1113743}  # 7 天/限時活動簽到（支援正常簽到與補簽）
+FALLBACK_ACTIVITY_IDS = [1113434]
+ENDED_ACTIVITY_IDS = {1113743}  # 已結束活動，不再驗證或簽到
+TYPE2_ACTIVITY_IDS = set()  # 目前沒有啟用中的限時簽到活動
 AUTO_CODES_URL = "https://autopheroes.space/api/public/state"
 REDEEM_CACHE_FILE = "redeemed_codes.json"
 
@@ -325,7 +326,7 @@ def fetch_candidate_activity_ids() -> list[int]:
 def verify_sign_in_activities(
     session: requests.Session, token: str, candidates: list[int]
 ) -> list[int]:
-    all_candidates = list(dict.fromkeys([*FALLBACK_ACTIVITY_IDS, *candidates]))
+    all_candidates = [cid for cid in dict.fromkeys([*FALLBACK_ACTIVITY_IDS, *candidates]) if cid not in ENDED_ACTIVITY_IDS]
 
     headers = {
         "authorization": f"Bearer {token}",
@@ -364,7 +365,7 @@ def verify_sign_in_activities(
             print(f"⚠️ 驗證活動 [{cid}] 發生錯誤：{e}")
         time.sleep(0.8)
 
-    merged = list(dict.fromkeys([*FALLBACK_ACTIVITY_IDS, *valid_ids]))
+    merged = [cid for cid in dict.fromkeys([*FALLBACK_ACTIVITY_IDS, *valid_ids]) if cid not in ENDED_ACTIVITY_IDS]
     print(f"✅ 本次執行的簽到活動：{merged}")
     return merged
 
