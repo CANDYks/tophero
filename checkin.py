@@ -122,10 +122,6 @@ def is_time_nearly_up(start_time: float, extra_seconds: int = 0) -> bool:
     return (time.monotonic() - start_time + extra_seconds) >= MAX_RUN_SECONDS
 
 
-class RateLimitDeferred(Exception):
-    """Stop this batch rather than continuing to send requests after HTTP 429."""
-
-
 def request_with_retry(
     session: requests.Session,
     method: str,
@@ -137,31 +133,44 @@ def request_with_retry(
     start_time: float | None = None,
     **kwargs,
 ):
-    from email.utils import parsedate_to_datetime
-    from datetime import datetime, timezone
+    """短重試後若仍遇 429，自動休眠 11 分鐘等官網 IP 解鎖再重試"""
+    did_long_cooldown = False
 
-    resp = session.request(method, url, timeout=15, **kwargs)
-    if resp.status_code != 429:
-        return resp
-    if not allow_long_cooldown or ip_state is None or start_time is None:
-        raise RateLimitDeferred("HTTP 429：停止本批，留待下次排程")
-    count = ip_state.get("cooldowns", 0)
-    wait = COOLDOWN_429_MINUTES * 60 * (2 ** min(count, 3))
-    raw = resp.headers.get("Retry-After", "")
-    try:
-        seconds = int(raw) if raw.isdigit() else (parsedate_to_datetime(raw) - datetime.now(timezone.utc)).total_seconds()
-        wait = max(wait, seconds)
-    except (ValueError, TypeError, OverflowError):
-        pass
-    if count >= MAX_IP_COOLDOWNS or is_time_nearly_up(start_time, wait + 30):
-        raise RateLimitDeferred("HTTP 429：等待超出安全時限，留待下次排程")
-    ip_state["cooldowns"] = count + 1
-    print(f"⏳ HTTP 429：遵守冷卻時間，等待 {wait / 60:.1f} 分鐘後僅重試一次")
-    sleep_with_heartbeat(wait / 60, step_minutes=5)
-    resp = session.request(method, url, timeout=15, **kwargs)
-    if resp.status_code == 429:
-        raise RateLimitDeferred("HTTP 429：冷卻後仍限流，停止本批")
-    return resp
+    while True:
+        for attempt in range(1, max_retries + 1):
+            resp = session.request(method, url, timeout=15, **kwargs)
+            if resp.status_code != 429:
+                return resp
+            if attempt < max_retries:
+                retry_after = resp.headers.get("Retry-After")
+                wait_sec = (
+                    min(int(retry_after), 30)
+                    if (retry_after and retry_after.isdigit())
+                    else base_wait * attempt
+                )
+                print(
+                    f"⏳ 觸發頻率限制 (429)，等待 {wait_sec} 秒後重試 ({attempt}/{max_retries - 1})..."
+                )
+                time.sleep(wait_sec)
+
+        can_cooldown = (
+            allow_long_cooldown
+            and not did_long_cooldown
+            and ip_state is not None
+            and start_time is not None
+            and ip_state["cooldowns"] < MAX_IP_COOLDOWNS
+            and not is_time_nearly_up(start_time, COOLDOWN_429_MINUTES * 60)
+        )
+        if not can_cooldown:
+            return resp
+
+        did_long_cooldown = True
+        ip_state["cooldowns"] += 1
+        print(
+            f"   😴 仍處於 IP 限流 (429)，自動休眠 {COOLDOWN_429_MINUTES} 分鐘等解鎖 "
+            f"({ip_state['cooldowns']}/{MAX_IP_COOLDOWNS})..."
+        )
+        sleep_with_heartbeat(COOLDOWN_429_MINUTES, step_minutes=5)
 
 
 def extract_token(resp: requests.Response, session: requests.Session) -> str:
@@ -359,8 +368,6 @@ def verify_sign_in_activities(
                                 and type(x.get("is_available_sign_in")) is bool for x in rows))
                     if has_items:
                         valid_ids.append(cid)
-        except RateLimitDeferred:
-            raise
         except Exception as e:
             print(f"⚠️ 驗證活動 [{cid}] 發生錯誤：{e}")
         time.sleep(0.8)
@@ -688,9 +695,6 @@ def redeem_gift_codes(
                     done_set.add(code)
                     result_text = f"{code}:⏭️code={code_val}({msg})"
                     break
-            except RateLimitDeferred:
-                cache[ckey] = sorted(done_set)
-                raise
             except Exception as e:
                 result_text = f"{code}:❌錯誤({e})"
                 break
@@ -747,18 +751,12 @@ def main():
     active_ids: list[int] | None = None
 
     results = []
-    stats = dict(completed=0, failed=0, deferred=0, pending=0, signed=0, already=0, makeup=0, redeemed=0)
-    issues = []
-    seen_activities = set()
     has_error = False
 
     try:
         for idx, (pid, sid) in enumerate(accounts):
             if is_time_nearly_up(start_time):
                 print("⏱️ 已達 5 小時安全存檔時限，先保存進度，其餘帳號留待下次自動接續。")
-                stats["pending"] += len(accounts)-idx
-                issues.extend(mask_uid(p) + " 未處理" for p, _ in accounts[idx:])
-                has_error = True
                 break
 
             masked = mask_uid(pid)
@@ -769,7 +767,6 @@ def main():
                 token = login_player(session, pid, sid, ip_state, start_time)
                 active_ids = verify_sign_in_activities(session, token, candidate_ids)
 
-                seen_activities.update(active_ids)
                 ok, detail = checkin_activities(
                     session, token, active_ids, ip_state, start_time
                 )
@@ -785,33 +782,12 @@ def main():
                     start_time,
                 )
 
-                stats["makeup"] += detail.count("(補)✅成功")
-                stats["signed"] += detail.count("✅成功") - detail.count("(補)✅成功")
-                stats["already"] += detail.count("⏭️已簽到")
-                stats["redeemed"] += redeem_summary.count(":✅成功")
-                ok = ok and not any(x in redeem_summary for x in ("❌", "⏳"))
-                stats["completed" if ok else "failed"] += 1
-                if not ok: issues.append(masked + " 簽到或兌換異常")
                 status = "✅" if ok else "⚠️"
                 if not ok:
                     has_error = True
                 line = f"{status} 帳號 `{masked}`：{detail}{redeem_summary}"
-            except RateLimitDeferred as e:
-                has_error = True
-                stats["deferred"] += 1
-                stats["pending"] += len(accounts)-idx-1
-                issues.append(masked + " 限流延期")
-                issues.extend(mask_uid(p) + " 未處理" for p, _ in accounts[idx+1:])
-                line = f"⏳ 帳號 `{masked}` 限流延期：{e}"
-                print(line)
-                results.append(line)
-                for pending_pid, _ in accounts[idx + 1:]:
-                    results.append(f"⏳ 帳號 `{mask_uid(pending_pid)}` 尚未處理，留待下次排程")
-                break
             except Exception as e:
                 has_error = True
-                stats["failed"] += 1
-                issues.append(masked + " 執行錯誤")
                 line = f"❌ 帳號 `{masked}` 執行錯誤：{e}"
 
             print(line)
@@ -831,13 +807,8 @@ def main():
     finally:
         save_redeem_cache(redeem_cache)
 
-    from report import send
-    report = dict(stats, batch=batch_idx, expected=len(accounts), issues=issues,
-                  activities=sorted(seen_activities), codes=len(gift_codes),
-                  seconds=int(time.monotonic()-start_time), cooldowns=ip_state["cooldowns"])
-    with open(f"batch-report-{batch_idx}.json", "w", encoding="utf-8") as f:
-        json.dump(report, f, ensure_ascii=False)
-    send([report])
+    header = f"🎮 **王國之歌自動簽到＆禮包碼結果**（第 {batch_idx}/{total_batches} 批，簽到：`{active_ids}`）\n"
+    notify_discord(header + discovery_status + "\n" + "\n".join(results))
 
     if has_error:
         raise SystemExit(1)

@@ -32,9 +32,8 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
-      max-parallel: 2
       matrix:
-        batch: [1, 2, 3, 4]
+        batch: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -63,7 +62,7 @@ jobs:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           MANUAL_CODES: ${{ github.event.inputs.codes }}
           BATCH_INDEX: ${{ matrix.batch }}
-          TOTAL_BATCHES: "4"
+          TOTAL_BATCHES: "3"
         run: python checkin.py
       - name: Save redeemed codes cache
         if: always()
@@ -71,28 +70,3 @@ jobs:
         with:
           path: redeemed_codes.json
           key: redeemed-codes-v2-b${{ matrix.batch }}-${{ github.run_id }}
-      - name: Upload batch report
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: batch-report-${{ matrix.batch }}
-          path: batch-report-${{ matrix.batch }}.json
-          retention-days: 1
-  summary:
-    needs: [discovery, checkin]
-    if: ${{ always() && !cancelled() }}
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-      - run: pip install requests
-      - uses: actions/download-artifact@v4
-        continue-on-error: true
-        with:
-          pattern: batch-report-*
-          path: reports
-      - run: python report.py
-        env:
-          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
